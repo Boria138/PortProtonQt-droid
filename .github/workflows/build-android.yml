@@ -1,0 +1,161 @@
+name: Build PortProtonQt for Android
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  appimage:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch PortProtonQt main
+        id: portprotonqt
+        run: |
+          git clone --single-branch --branch main https://github.com/linux-gaming-ru/PortProtonQt.git upstream-portprotonqt
+          echo "commit=$(git -C upstream-portprotonqt rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Cache the AppImage for unchanged inputs
+        id: appimage-cache
+        uses: actions/cache@v5
+        with:
+          path: dist/PortProtonQt-*-aarch64.AppImage
+          key: ppqt-appimage-v1-${{ runner.arch }}-${{ steps.portprotonqt.outputs.commit }}-${{ hashFiles('build-appimage*.sh', 'appimage-*.patch') }}
+      - name: Build AArch64 AppImage
+        if: steps.appimage-cache.outputs.cache-hit != 'true'
+        run: bash build-appimage.sh upstream-portprotonqt HEAD
+      - name: Validate the AppImage
+        run: |
+          shopt -s nullglob
+          images=(dist/PortProtonQt-*-aarch64.AppImage)
+          [[ ${#images[@]} -eq 1 ]] || { echo 'Expected one AArch64 AppImage' >&2; exit 1; }
+          bash validate-appimage.sh "${images[0]}"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: PortProtonQt-AppImage-aarch64
+          path: dist/PortProtonQt-*-aarch64.AppImage
+          if-no-files-found: error
+          compression-level: 0
+
+  apk:
+    name: APK (${{ matrix.gpu }})
+    runs-on: ubuntu-24.04
+    needs: appimage
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: [adreno, powervr]
+    env:
+      APK_VARIANT: ${{ matrix.gpu }}
+      DROIDDECK_COMMIT: de9c8ededf9145c8ba3acd1647c61aa787dca043
+      DROIDDECK_GITHUB_REPOSITORY: Droid-Deck/DroidDeck
+    steps:
+      - name: Free disk space for APK build
+        uses: jlumbroso/free-disk-space@v2.0.0
+        with:
+          android: 'false'
+          dotnet: 'true'
+          haskell: 'true'
+          large-packages: 'false'
+          docker-images: 'true'
+          preinstalled-runtimes: 'false'
+          swap-storage: 'false'
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: Droid-Deck/DroidDeck
+          ref: ${{ env.DROIDDECK_COMMIT }}
+          path: upstream-droiddeck
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: PortProtonQt-AppImage-aarch64
+          path: appimage
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-read-only: false
+      - uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: '12266719'
+          packages: platform-tools
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - name: Install APK build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 cpio rpm2cpio zstd
+          source upstream-droiddeck/tools/ci/toolchains.env
+          sdkmanager --channel=3 'platforms;android-34' 'build-tools;35.0.0' "ndk;$CI_ANDROID_NDK_VERSION"
+      - name: Verify the pinned DroidDeck NDK
+        run: bash upstream-droiddeck/tools/ci/resolve-ndk.sh
+      - name: Restore DroidDeck build cache
+        id: droiddeck-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cache/droiddeck-build
+            ~/.cache/droiddeck-pack-inputs
+          key: ppqt-droiddeck-v1-${{ matrix.gpu }}-${{ runner.os }}-${{ runner.arch }}-${{ env.DROIDDECK_COMMIT }}-${{ env.NDK_VERSION }}
+      - name: Build and verify standalone APK
+        id: build-apk
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DROIDDECK_NDK_VERSION: ${{ env.NDK_VERSION }}
+        run: |
+          df -h / /tmp "$GITHUB_WORKSPACE"
+          bash build-apk.sh upstream-droiddeck appimage/PortProtonQt-*-aarch64.AppImage "$APK_VARIANT"
+      - name: Save prepared DroidDeck cache
+        if: ${{ !cancelled() && steps.build-apk.outputs.runtime-prepared == 'true' && steps.droiddeck-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.cache/droiddeck-build
+            ~/.cache/droiddeck-pack-inputs
+          key: ${{ steps.droiddeck-cache.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: PortProtonQt-APK-arm64-${{ matrix.gpu }}
+          path: dist/PortProtonQt-android-arm64-${{ matrix.gpu }}.apk
+          if-no-files-found: error
+          compression-level: 0
+
+  prerelease:
+    name: Publish APK pre-release
+    runs-on: ubuntu-24.04
+    needs: apk
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: PortProtonQt-APK-arm64-*
+          path: apk
+          merge-multiple: true
+      - name: Publish both APK variants
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          assets=(apk/PortProtonQt-android-arm64-{adreno,powervr}.apk)
+          for asset in "${assets[@]}"; do
+            [[ -s "$asset" ]] || { echo "Missing or empty APK: $asset" >&2; exit 1; }
+          done
+
+          tag="android-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" "${assets[@]}" \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "Android APK #${GITHUB_RUN_NUMBER} (attempt ${GITHUB_RUN_ATTEMPT})" \
+            --notes "ARM64 APKs for Adreno and PowerVR. [Build run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT})."

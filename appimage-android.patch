@@ -1,0 +1,2798 @@
+diff --git a/build-aux/AppImage/portprotonqt-appimage.sh b/build-aux/AppImage/portprotonqt-appimage.sh
+--- a/build-aux/AppImage/portprotonqt-appimage.sh
++++ b/build-aux/AppImage/portprotonqt-appimage.sh
+@@ -23,6 +23,9 @@ export DEPLOY_SDL=1
+ export DEPLOY_PYTHON=1
+ export MAIN_BIN=portprotonqt
+ export OPTIMIZE_LAUNCH=1
++# No thumbnail-only SquashFS
++# image that DroidDeck could mistake for the actual DwarFS payload.
++export SQUASHFS_METADATA_SIDECAR=0
+ 
+ # Adjust comp settings to bypass oom-killer
+ export DWARFS_COMP="zstd:level=15 -S22 -B5"
+@@ -49,8 +52,6 @@ test -n "$COMMON_LIB_DIR"
+ GAMEPAD_LIBRARY="$COMMON_LIB_DIR/libportprotonqt_gamepad.so"
+ test -f "$GAMEPAD_LIBRARY"
+ 
+-KEYBOARD_LIBRARY="$COMMON_LIB_DIR/libportprotonqt_keyboard.so"
+-test -f "$KEYBOARD_LIBRARY"
+ 
+ MEDIA_LIBRARY="$COMMON_LIB_DIR/libportprotonqt_media.so"
+ test -f "$MEDIA_LIBRARY"
+@@ -61,7 +62,6 @@ quick-sharun \
+ 	/usr/bin/update-mime-database \
+ 	/usr/bin/vk_gpu_info \
+ 	"$GAMEPAD_LIBRARY" \
+-	"$KEYBOARD_LIBRARY" \
+ 	"$MEDIA_LIBRARY" \
+ 	/usr/lib/libQt6Core.so* \
+ 	/usr/lib/libQt6Gui.so* \
+@@ -113,5 +113,16 @@ for module in "$PYSIDE_DIR"/Qt*.so; do
+ done
+ rm -rf "$PYSIDE_DIR"/QtAsyncio
+ 
++# DwarFS can deduplicate the data without storing hardlinks. Keep separate
++# inodes for the sharun wrappers: libarchive cannot restore their hardlinks
++# under Android PRoot, but the wrappers still need their original names.
++find ./AppDir -type f -links +1 -exec sh -ec '
++    for file do
++        copy=$(mktemp "${file%/*}/.ppqt-unlink.XXXXXXXX")
++        cp --reflink=auto --preserve=all -- "$file" "$copy"
++        mv -f -- "$copy" "$file"
++    done
++' sh {} + || exit 1
++
+ # Turn AppDir into AppImage
+ quick-sharun --make-appimage
+diff --git a/build-aux/share/portproton/scripts/functions_helper b/build-aux/share/portproton/scripts/functions_helper
+--- a/build-aux/share/portproton/scripts/functions_helper
++++ b/build-aux/share/portproton/scripts/functions_helper
+@@ -2930,7 +2930,6 @@ pw_prepare_gamescope_launch () {
+ 
+         [[ "${PW_GS_ENABLE_GAMESCOPE_WSI}" == "1" ]] && export ENABLE_GAMESCOPE_WSI="1"
+         [[ "${PW_GS_SDL_VIDEODRIVER_X11}" == "1" ]] && export SDL_VIDEODRIVER="x11"
+-        [[ "${PW_GS_MANGOAPP}" == "1" ]] && export PW_MANGOHUD="0"
+         if [[ "${PW_GS_HDR_ENABLE}" == "1" && "${PW_GS_ENABLE_GAMESCOPE_WSI}" == "1" ]] ; then
+             export ENABLE_HDR_WSI="1"
+             export DXVK_HDR="1"
+@@ -2941,7 +2940,11 @@ pw_prepare_gamescope_launch () {
+             [[ -n "${PW_GS_FILTER_MODE}" && "${PW_GS_FILTER_MODE}" != "disabled" ]] && export PW_WINE_FULLSCREEN_FSR="0"
+         fi
+         edit_db_from_gui PW_GAMESCOPE_ARGS_NEW
+-        export PW_RUN_GAMESCOPE="env ${PW_GAMESCOPE_VARIABLES_BEFORE}gamescope${PW_ID_VIDEO}${PW_GAMESCOPE_ARGS_NEW} env ${PW_GAMESCOPE_VARIABLES_AFTER}--"
++        local gs_args=" ${PW_GAMESCOPE_ARGS_NEW} "
++        while [[ "${gs_args}" == *[[:space:]]--mangoapp[[:space:]]* ]] ; do
++            gs_args="${gs_args/[[:space:]]--mangoapp[[:space:]]/ }"
++        done
++        export PW_RUN_GAMESCOPE="env ${PW_GAMESCOPE_VARIABLES_BEFORE}gamescope${PW_ID_VIDEO}${gs_args}env ${PW_GAMESCOPE_VARIABLES_AFTER}--"
+     fi
+ }
+ 
+@@ -3409,16 +3412,6 @@ start_portproton () {
+         fi
+     fi
+ 
+-    if [[ -f "$PATH_TO_GAME/MangoHud.conf" ]] ; then
+-        unset MANGOHUD_CONFIG
+-        export MANGOHUD_CONFIGFILE="$PATH_TO_GAME/MangoHud.conf"
+-        print_info "Custom MangoHud.conf in use: $MANGOHUD_CONFIGFILE"
+-    elif [[ "${PW_MANGOHUD_USER_CONF}" == 1 ]] ; then
+-        pw_select_mangohud_user_conf
+-    fi
+-
+-    [[ "${PW_VKBASALT_USER_CONF}" == 1 ]] && pw_select_vkbasalt_user_conf
+-
+     pw_select_gpu
+ 
+     if [[ -f "$PATH_TO_GAME/dxvk.conf" ]] ; then
+@@ -4261,8 +4254,7 @@ start_portproton () {
+     # fixed msxml3 with new wine
+     get_and_set_reg_file --delete 'Software\Wine\DllOverrides' '*msxml3'
+ 
+-    pw_mangohud_check
+-    pw_vkbasalt_check
++    export PW_MANGOHUD=0 PW_VKBASALT=0 MANGOHUD=0 DISABLE_VKBASALT=1
+     pw_lsfg_vk_check
+     pw_save_session_env || print_warning "Could not save Wine session environment"
+ }
+@@ -4787,30 +4779,60 @@ gui_proton_downloader () {
+     elif [[ "${PW_WINE_USE^^}" == WINE_*_LG ]] || [[ "${PW_WINE_USE^^}" == WINE_LG ]]
+     then PW_WINE_USE="${PW_WINE_LG_VER}"
+     fi
++    local droiddeck_tag="" droiddeck_latest=0 dir name
++    local droiddeck_pattern='^droiddeck-proton-([0-9]+-[0-9]+(\.[0-9]+)*)-aarch64$'
++    if [[ "${PW_WINE_USE^^}" == DROIDDECK_PROTON ]] ; then
++        droiddeck_latest=1
++        PW_WINE_USE=$(curl -fsSL --max-time 5 https://api.github.com/repos/Droid-Deck/DroidDeck-Proton/releases/latest \
++            | python_module json_tools droiddeck-proton-version 2>/dev/null) || PW_WINE_USE=""
++        if [[ ! "${PW_WINE_USE,,}" =~ $droiddeck_pattern ]] ; then
++            PW_WINE_USE=$(
++                for dir in "${PORT_DATA_PATH}/data/dist/"* ; do
++                    name=${dir##*/}
++                    if [[ -d "$dir" && "${name,,}" =~ $droiddeck_pattern ]] ; then
++                        printf '%s\n' "${name,,}"
++                    fi
++                done | sort -V | tail -n 1
++            )
++            if [[ -z "$PW_WINE_USE" ]] ; then
++                fatal "Could not find the latest DroidDeck-Proton AArch64 release and no local version is installed"
++                return 1
++            fi
++        fi
++    fi
++    if [[ "${PW_WINE_USE,,}" =~ $droiddeck_pattern ]] ; then
++        droiddeck_tag="DroidDeck-Proton-${BASH_REMATCH[1]}"
++        PW_WINE_USE="${droiddeck_tag}-aarch64"
++    fi
+     export PW_WINE_USE
+ 
+     if [[ "${PW_WINE_USE}" = /* ]] && [[ -d "${PW_WINE_USE}" ]] ; then
+         return 0
+-    elif [[ -d "${PORT_DATA_PATH}/data/dist/${PW_WINE_USE^^}" ]] ; then
++    elif [[ -d "${PORT_DATA_PATH}/data/dist/${PW_WINE_USE^^}" ]] \
++    || [[ -n "$droiddeck_tag" && -d "${PORT_DATA_PATH}/data/dist/${PW_WINE_USE}" ]] ; then
+         return 0
+     fi
+ 
+-    METADATA_CLOUD_URL="https://git.linux-gaming.ru/Boria138/PortProton-Wine-Metadata/raw/branch/main/wine_metadata_all.json"
+-    METADATA_GITHUB_URL="https://raw.githubusercontent.com/linux-gaming-ru/PortProtonQt-Wine-Metadata/main/wine_metadata_all.json"
+-    if [[ "${MIRROR}" == CLOUD ]] ; then
+-        METADATA=$(curl -fL -A 'PortProton' -s "$METADATA_CLOUD_URL")
+-    else
+-        METADATA=$(curl -fL -s "$METADATA_GITHUB_URL")
+-    fi
+-    if [[ -z "$METADATA" ]] ; then
+-        fatal "failed to fetch metadata"
+-    fi
+-
+     pw_download_get_wine () {
+         local URL_VERSION_PROTON_GIT
+         local VERSION="$1"
+         print_info "Download and install ${VERSION}..."
+-        URL_VERSION_PROTON_GIT=$(python_module json_tools wine-url "$VERSION" <<< "$METADATA" 2>/dev/null)
++        if [[ -n "$droiddeck_tag" ]] ; then
++            URL_VERSION_PROTON_GIT="https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/${droiddeck_tag}/${VERSION}.tar.gz"
++        else
++            local METADATA METADATA_CLOUD_URL METADATA_GITHUB_URL
++            METADATA_CLOUD_URL="https://git.linux-gaming.ru/Boria138/PortProton-Wine-Metadata/raw/branch/main/wine_metadata_all.json"
++            METADATA_GITHUB_URL="https://raw.githubusercontent.com/linux-gaming-ru/PortProtonQt-Wine-Metadata/main/wine_metadata_all.json"
++            if [[ "${MIRROR}" == CLOUD ]] ; then
++                METADATA=$(curl -fL -A 'PortProton' -s "$METADATA_CLOUD_URL")
++            else
++                METADATA=$(curl -fL -s "$METADATA_GITHUB_URL")
++            fi
++            if [[ -z "$METADATA" ]] ; then
++                fatal "failed to fetch metadata"
++            fi
++            URL_VERSION_PROTON_GIT=$(python_module json_tools wine-url "$VERSION" <<< "$METADATA" 2>/dev/null)
++        fi
+         if [[ -z "$URL_VERSION_PROTON_GIT" ]]; then
+             fatal "no URL found for version ${VERSION}"
+         fi
+@@ -4823,7 +4845,7 @@ gui_proton_downloader () {
+         if try_download "${URL_VERSION_PROTON_GIT}" "${PORT_DATA_PATH}/data/tmp/$FILENAME" "$USE_MIRROR" ; then
+             if unpack "${PORT_DATA_PATH}/data/tmp/${FILENAME}" "${PORT_DATA_PATH}/data/dist/" ; then
+                 try_remove_file "${PORT_DATA_PATH}/data/tmp/${FILENAME}"
+-                if [[ -n "${PW_EXE_FILE}" ]] ; then
++                if [[ -n "${PW_EXE_FILE}" && "$droiddeck_latest" != 1 ]] ; then
+                     PW_WINE_USE=${VERSION^^}
+                     edit_db_from_gui PW_WINE_USE
+                 fi
+diff --git a/build-aux/share/portproton/scripts/var b/build-aux/share/portproton/scripts/var
+--- a/build-aux/share/portproton/scripts/var
++++ b/build-aux/share/portproton/scripts/var
+@@ -30,7 +30,7 @@ export PW_RT_MOUNT_RO=("")
+ export PW_RT_MOUNT_RW=("/media" "/mnt" "/run/media/${USER}" "${PORT_DATA_PATH}")
+ 
+ ###OTHER VARIABLES###
+-check_variables PW_WINE_USE "PROTON_LG"
++check_variables PW_WINE_USE "DROIDDECK_PROTON"
+ check_variables PROTON_USE_XALIA "0"
+ check_variables PW_USE_RUNTIME "1"
+ check_variables PW_USE_D7VK "0"
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -46,5 +46,2 @@
+-keyboard_deps = [dependency('wayland-client'), dependency('x11')]
+-keyboard_sources = files('build-aux/src/keyboard_backend.c')
+-
+ # Install Python package
+ subdir('portprotonqt')
+diff --git a/portprotonqt/app.py b/portprotonqt/app.py
+--- a/portprotonqt/app.py
++++ b/portprotonqt/app.py
+@@ -9,6 +9,7 @@ import urllib.error
+ import urllib.request
+ from urllib.parse import quote, unquote
+ from logging import Logger
++from pathlib import Path
+ 
+ import psutil
+ 
+@@ -35,7 +36,7 @@ from portprotonqt.config import (
+     window_config,
+ )
+ from portprotonqt.logger import get_logger, setup_logger
+-from portprotonqt.native_games import NATIVE_URI_PREFIX, create_native_desktop_file
++from portprotonqt.native_games import NATIVE_URI_PREFIX, create_native_desktop_file, read_native_game
+ from portprotonqt.cli import (
+     parse_args,
+     is_portproton_url,
+@@ -45,9 +46,6 @@ from portprotonqt.cli import (
+     is_launch_file,
+     is_prefix_backup_file,
+     normalize_launch_path,
+-    add_steam_compat_tool,
+-    reinstall_steam_compat_tool,
+-    remove_steam_compat_tool,
+     clear_cache,
+     reset_settings,
+     parse_resolution,
+@@ -143,6 +141,9 @@ def is_restore_prefix_request(args: argparse.Namespace) -> bool:
+ 
+ def main():
+     parsed_args = parse_args()
++    if (parsed_args.file_or_url or "").startswith(("gog://", "egs://")):
++        get_logger(__name__).error("GOG and Epic Games are not available in the Android build")
++        return 1
+     if parsed_args.list_games or parsed_args.game_info or parsed_args.edit_game:
+         import orjson
+ 
+@@ -195,21 +196,6 @@ def main():
+             return 1
+         return 0
+ 
+-    # Handle --reinstall-steam-compat-tool flag
+-    if parsed_args.reinstall_steam_compat_tool:
+-        success = reinstall_steam_compat_tool()
+-        sys.exit(0 if success else 1)
+-
+-    # Handle --add-steam-compat-tool flag
+-    if parsed_args.add_steam_compat_tool:
+-        success = add_steam_compat_tool()
+-        sys.exit(0 if success else 1)
+-
+-    # Handle --remove-steam-compat-tool flag
+-    if parsed_args.remove_steam_compat_tool:
+-        success = remove_steam_compat_tool()
+-        sys.exit(0 if success else 1)
+-
+     if parsed_args.clear_cache:
+         success = clear_cache()
+         sys.exit(0 if success else 1)
+@@ -363,13 +349,11 @@ def main():
+ 
+     from PySide6.QtCore import QLockFile, QStandardPaths, QThread, Signal
+     from PySide6.QtNetwork import QLocalServer, QLocalSocket
+-    from requests import RequestException
+     from portprotonqt.appimage_updater import (
+         APPIMAGE_UPDATE_START_DELAY_MS,
+         AppImageUpdateWorker,
+     )
+     from portprotonqt.main_window import MainWindow
+-    from portprotonqt.gog_api import GOGAPI
+     from portprotonqt.port_data_path_selector import ask_portdata_path, is_portdata_path_read_write
+     from portprotonqt.portproton_api import (
+         PortProtonAPI,
+@@ -545,6 +529,11 @@ def main():
+                 "protondb_appid": game[16] if len(game) > 16 else "",
+             })
+ 
++        if source == "native":
++            game = read_native_game(Path(app_id))
++            if game is not None:
++                open_card([game])
++            return
+         loader = getattr(window, f"_load_{source}_games_async")
+         loader(open_card)
+ 
+@@ -554,7 +543,7 @@ def main():
+         target: str, silent: bool, log_mode: bool = False, confirm: bool = False,
+     ) -> None:
+         nonlocal restart_target
+-        if restart_target is not None:
++        if restart_target is not None or target.startswith(("gog://", "egs://")):
+             return
+         if silent and (confirm or window.game_processes):
+             message_box = QMessageBox(window)
+@@ -647,6 +636,7 @@ def main():
+                     ):
+                         if not msg.startswith("silent:"):
+                             window.setWindowState(window.windowState() & ~Qt.WindowState.WindowMinimized)
++                            window.input_manager.handle_fullscreen_slot(True)
+                             window.show()
+                             window.raise_()
+                             window.activateWindow()
+@@ -656,16 +646,6 @@ def main():
+                                 window.windowState() | Qt.WindowState.WindowActive
+                             )
+ 
+-                        if ":fullscreen" in msg:
+-                            logger.info("Switching to fullscreen via IPC")
+-                            display_config.set_fullscreen(True)
+-                            window.input_manager.handle_fullscreen_slot(True)
+-                        else:
+-                            if msg.startswith("show"):
+-                                logger.info("Switching to normal window via IPC")
+-                                display_config.set_fullscreen(False)
+-                                window.input_manager.handle_fullscreen_slot(False)
+-
+                         if msg.startswith("silent:"):
+                             target = unquote(msg[7:].strip())
+                             handle_game_request(target, True, confirm=True)
+@@ -732,50 +712,11 @@ def main():
+ 
+     local_server.newConnection.connect(handle_new_connection)
+ 
+-    # --- Initial fullscreen state ---
+-    launch_fullscreen = args.fullscreen or display_config.get_fullscreen()
+-    launch_auto_fullscreen = (
+-        display_config.get_auto_fullscreen_gamepad()
+-        and not launch_fullscreen
+-        and getattr(window.input_manager, "gamepad", None) is not None
+-    )
+-    launch_minimized = (
+-        silent_game_request
+-        or (
+-            display_config.get_start_minimized()
+-            and not args.fullscreen
+-            and not launch_auto_fullscreen
+-            and window_resolution is None
+-            and exe_path is None
+-            and backup_request is None
+-            and restore_prefix_path is None
+-            and autoinstall_path is None
+-            and theme_store_id is None
+-            and gog_launch_uri is None
+-            and egs_launch_uri is None
+-        )
+-    )
+-    if launch_minimized:
+-        logger.info("Launching in tray")
++    # Silent game shortcuts do not open the launcher. Otherwise always use fullscreen.
++    if silent_game_request:
+         window.hide()
+-    elif launch_fullscreen:
+-        logger.info(
+-            f"Launching in fullscreen mode ({'--fullscreen' if args.fullscreen else 'config'})"
+-        )
+-        display_config.set_fullscreen(True)
+-        window.input_manager.handle_fullscreen_slot(True)
+-    elif launch_auto_fullscreen:
+-        logger.info("Launching in fullscreen mode (gamepad)")
+-        window.input_manager.handle_fullscreen_slot(True)
+-        window.updateControlHints("force")
+-    elif window_resolution:
+-        logger.info(f"Launching with resolution: {window_resolution[0]}x{window_resolution[1]}")
+-        window.resize(window_resolution[0], window_resolution[1])
+-        window.showNormal()
+     else:
+-        logger.info("Launching in normal mode")
+-        display_config.set_fullscreen(False)
+-        window.showNormal()
++        window.input_manager.handle_fullscreen_slot(True)
+ 
+     appimage_update_progress: AppImageUpdateProgressDialog | None = None
+ 
+@@ -816,7 +757,7 @@ def main():
+         if window.appimageUpdateWorker is not None:
+             window.appimageUpdateWorker.start()
+ 
+-    if not is_silent_launch:
++    if not is_silent_launch and ui_config.get_auto_appimage_updates():
+         window.appimageUpdateWorker = AppImageUpdateWorker("check")
+         window.appimageUpdateWorker.update_available.connect(show_appimage_update_prompt)
+         window.appimageUpdateWorker.finished.connect(
+@@ -825,27 +766,6 @@ def main():
+         window.appimageUpdateWorker.finished.connect(window.appimageUpdateWorker.deleteLater)
+         QTimer.singleShot(APPIMAGE_UPDATE_START_DELAY_MS, window, start_appimage_update_check)
+ 
+-    class GOGDLUpdateWorker(QThread):
+-        """Update gogdl without blocking the UI thread."""
+-
+-        def __init__(self, api: GOGAPI) -> None:
+-            super().__init__()
+-            self.api = api
+-
+-        def run(self) -> None:
+-            try:
+-                self.api.update_gogdl()
+-            except (OSError, RequestException):
+-                logger.exception("Failed to update gogdl")
+-
+-    gogdl_update_worker = GOGDLUpdateWorker(window.gog_api)
+-    window.gogdlUpdateWorker = gogdl_update_worker
+-    gogdl_update_worker.finished.connect(
+-        lambda: setattr(window, "gogdlUpdateWorker", None)
+-    )
+-    gogdl_update_worker.finished.connect(gogdl_update_worker.deleteLater)
+-    gogdl_update_worker.start()
+-
+     # Execute the initial PortProton command after the UI is set up
+     class InitialCommandWorker(QThread):
+         """Worker thread to run initial PortProton command without blocking UI."""
+diff --git a/portprotonqt/cli.py b/portprotonqt/cli.py
+--- a/portprotonqt/cli.py
++++ b/portprotonqt/cli.py
+@@ -56,21 +56,6 @@ def parse_args():
+         default='NOTSET',
+         help="Set logging level (ALL for all messages, default: NOTSET)"
+     )
+-    parser.add_argument(
+-        "--add-steam-compat-tool",
+-        action="store_true",
+-        help="Add PortProtonQt as a Steam compatibility tool if not already installed"
+-    )
+-    parser.add_argument(
+-        "--reinstall-steam-compat-tool",
+-        action="store_true",
+-        help="Reinstall PortProtonQt Steam compatibility tool in user Steam directory"
+-    )
+-    parser.add_argument(
+-        "--remove-steam-compat-tool",
+-        action="store_true",
+-        help="Remove PortProtonQt Steam compatibility tool from user Steam directory"
+-    )
+     parser.add_argument(
+         "--clear-cache",
+         action="store_true",
+@@ -348,8 +333,6 @@ def list_games() -> list[dict]:
+     overrides = _read_game_settings(Path(location) / "data/user.conf") if location else {}
+     games = _list_portproton_games(location, variables, overrides)
+     games.extend(_list_steam_games())
+-    for source in ("gog", "egs"):
+-        games.extend(_list_store_games(source, location, variables, overrides))
+     return games
+ 
+ 
+@@ -572,10 +555,8 @@ def remove_steam_compat_tool() -> bool:
+ def clear_cache() -> bool:
+     """Clear PortProtonQt cache."""
+     from portprotonqt.config import cache_config
+-    from portprotonqt.gog_api import GOGAPI
+ 
+     cache_config.clear_cache()
+-    GOGAPI().clear_library_cache()
+     print("PortProtonQt cache cleared")
+     return True
+ 
+diff --git a/portprotonqt/config/display.py b/portprotonqt/config/display.py
+--- a/portprotonqt/config/display.py
++++ b/portprotonqt/config/display.py
+@@ -17,16 +17,15 @@ class DisplayConfig(BaseConfig):
+ 
+     def get_fullscreen(self) -> bool:
+         """Get fullscreen mode setting."""
+-        return self._get_bool("fullscreen", False)
++        return True
+ 
+     def set_fullscreen(self, fullscreen: bool):
+         """Set fullscreen mode."""
+         validate_bool(fullscreen, "fullscreen")
+-        self._save_value("fullscreen", fullscreen, "bool")
+ 
+     def get_auto_fullscreen_gamepad(self) -> bool:
+         """Get auto-fullscreen for gamepad setting."""
+-        return self._get_bool("auto_fullscreen_gamepad", False)
++        return False
+ 
+     def set_auto_fullscreen_gamepad(self, auto: bool):
+         """Set auto-fullscreen for gamepad."""
+@@ -53,7 +52,7 @@ class DisplayConfig(BaseConfig):
+ 
+     def get_minimize_to_tray(self) -> bool:
+         """Get minimize-to-tray setting."""
+-        return self._get_bool("minimize_to_tray", False)
++        return False
+ 
+     def set_minimize_to_tray(self, minimize: bool):
+         """Set minimize-to-tray setting."""
+@@ -75,7 +74,7 @@ class DisplayConfig(BaseConfig):
+ 
+     def get_start_minimized(self) -> bool:
+         """Get start minimized setting."""
+-        return self._get_bool("start_minimized", False)
++        return False
+ 
+     def set_start_minimized(self, minimized: bool):
+         """Set start minimized setting."""
+@@ -84,8 +83,7 @@ class DisplayConfig(BaseConfig):
+ 
+     def get_tray_menu_mode(self) -> str:
+         """Get tray menu mode."""
+-        mode = self._get_str("tray_menu_mode", "compact")
+-        return mode if mode in ("detailed", "compact") else "compact"
++        return "compact"
+ 
+     def set_tray_menu_mode(self, mode: str) -> None:
+         """Set tray menu mode."""
+diff --git a/portprotonqt/config/game.py b/portprotonqt/config/game.py
+--- a/portprotonqt/config/game.py
++++ b/portprotonqt/config/game.py
+@@ -19,7 +19,9 @@ class GameConfig(BaseConfig):
+ 
+     def get_display_filter(self) -> str:
+         """Get game display filter."""
+-        return self._get_str("display_filter", "all")
++        # Ignore store filters saved by desktop builds without rewriting them.
++        saved = self._get_str("display_filter", "all")
++        return ",".join(source for source in saved.split(",") if source not in {"gog", "egs"}) or "all"
+ 
+     def set_display_filter(self, filter_value: str):
+         """Set game display filter."""
+diff --git a/portprotonqt/config/ui.py b/portprotonqt/config/ui.py
+--- a/portprotonqt/config/ui.py
++++ b/portprotonqt/config/ui.py
+@@ -446,7 +446,7 @@ class UIConfig(BaseConfig):
+ 
+     def get_download_wine_to_steam(self) -> bool:
+         """Get Steam compatibility tools download setting."""
+-        return self._get_download_bool("download_wine_to_steam", False)
++        return False
+ 
+     def set_download_wine_to_steam(self, enabled: bool) -> None:
+         """Set Steam compatibility tools download setting."""
+@@ -455,7 +455,7 @@ class UIConfig(BaseConfig):
+ 
+     def get_disable_steam_proton_scanning(self) -> bool:
+         """Get Steam Proton scanning setting."""
+-        return self._get_bool("disable_steam_proton_scanning", False)
++        return True
+ 
+     def set_disable_steam_proton_scanning(self, enabled: bool) -> None:
+         """Set Steam Proton scanning setting."""
+@@ -485,7 +485,7 @@ class UIConfig(BaseConfig):
+ 
+     def get_auto_appimage_updates(self) -> bool:
+         """Get AppImage self-update setting."""
+-        return self._get_download_bool("auto_appimage_updates", True)
++        return False  # Android builds never self-update the bundled AppImage.
+ 
+     def set_auto_appimage_updates(self, enabled: bool) -> None:
+         """Set AppImage self-update setting."""
+diff --git a/portprotonqt/context_menu_manager.py b/portprotonqt/context_menu_manager.py
+--- a/portprotonqt/context_menu_manager.py
++++ b/portprotonqt/context_menu_manager.py
+@@ -6,8 +6,8 @@ import configparser
+ from pathlib import Path
+ from typing import TYPE_CHECKING
+ from PySide6.QtWidgets import QMessageBox, QDialog, QMenu, QLineEdit, QApplication, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFrame
+-from PySide6.QtCore import QUrl, QPoint, QObject, Signal, Qt, QStandardPaths, QTimer, QSize, QProcess, QThread
+-from PySide6.QtGui import QDesktopServices, QIcon, QKeySequence, QAction
++from PySide6.QtCore import QPoint, QObject, Signal, Qt, QStandardPaths, QTimer, QSize, QProcess, QThread
++from PySide6.QtGui import QIcon, QKeySequence, QAction
+ from portprotonqt.localization import _
+ from portprotonqt.config import (
+     create_desktop_file,
+@@ -23,10 +23,7 @@ from portprotonqt.steam_api import (
+     add_to_steam,
+     fetch_client_icon_async,
+     get_steam_home,
+-    get_steam_libs,
+-    is_game_in_steam,
+     remove_from_steam,
+-    safe_vdf_load,
+ )
+ from portprotonqt.icon_extractor import generate_thumbnail
+ from portprotonqt.dialogs import AddGameDialog
+@@ -625,33 +622,6 @@ class ContextMenuManager:
+                 repair_action.triggered.connect(
+                     lambda: self.parent._repair_gog_game(game)
+                 )
+-                desktop_dir = QStandardPaths.writableLocation(
+-                    QStandardPaths.StandardLocation.DesktopLocation
+-                )
+-                desktop_path = self._get_shortcut_path(
+-                    game_card.name, desktop_dir
+-                )
+-                desktop_exists = os.path.exists(desktop_path)
+-                desktop_action = menu.addAction(
+-                    self._get_safe_icon("delete" if desktop_exists else "desktop"),
+-                    _("Remove from Desktop") if desktop_exists else _("Add to Desktop"),
+-                )
+-                desktop_action.triggered.connect(
+-                    lambda: self.remove_from_desktop(game_card.name)
+-                    if desktop_exists
+-                    else self.add_to_desktop(game_card.name, game_card.exec_line)
+-                )
+-                menu_path = self._get_menu_shortcut_path(game_card.name)
+-                menu_exists = os.path.exists(menu_path)
+-                menu_action = menu.addAction(
+-                    self._get_safe_icon("delete" if menu_exists else "menu"),
+-                    _("Remove from Menu") if menu_exists else _("Add to Menu"),
+-                )
+-                menu_action.triggered.connect(
+-                    lambda: self.remove_from_menu(game_card.name)
+-                    if menu_exists
+-                    else self.add_to_menu(game_card.name, game_card.exec_line)
+-                )
+                 delete_action = menu.addAction(
+                     self._get_safe_icon("delete"), _("Delete")
+                 )
+@@ -677,31 +647,6 @@ class ContextMenuManager:
+         if game_card.game_source == "egs":
+             app_id = str(game_card.appid)
+             if game_card.exec_line.startswith("egs://launch/"):
+-                desktop_dir = QStandardPaths.writableLocation(
+-                    QStandardPaths.StandardLocation.DesktopLocation
+-                )
+-                desktop_path = self._get_shortcut_path(game_card.name, desktop_dir)
+-                desktop_exists = os.path.exists(desktop_path)
+-                desktop_action = menu.addAction(
+-                    self._get_safe_icon("delete" if desktop_exists else "desktop"),
+-                    _("Remove from Desktop") if desktop_exists else _("Add to Desktop"),
+-                )
+-                desktop_action.triggered.connect(
+-                    lambda: self.remove_from_desktop(game_card.name)
+-                    if desktop_exists
+-                    else self.add_to_desktop(game_card.name, game_card.exec_line)
+-                )
+-                menu_path = self._get_menu_shortcut_path(game_card.name)
+-                menu_exists = os.path.exists(menu_path)
+-                menu_action = menu.addAction(
+-                    self._get_safe_icon("delete" if menu_exists else "menu"),
+-                    _("Remove from Menu") if menu_exists else _("Add to Menu"),
+-                )
+-                menu_action.triggered.connect(
+-                    lambda: self.remove_from_menu(game_card.name)
+-                    if menu_exists
+-                    else self.add_to_menu(game_card.name, game_card.exec_line)
+-                )
+                 update_action = menu.addAction(
+                     self._get_safe_icon("update"), _("Update")
+                 )
+@@ -747,34 +692,6 @@ class ContextMenuManager:
+             self._add_native_actions(menu, game_card)
+ 
+         if game_card.game_source == "steam":
+-            desktop_dir = QStandardPaths.writableLocation(
+-                QStandardPaths.StandardLocation.DesktopLocation
+-            )
+-            desktop_path = self._get_steam_shortcut_path(game_card.name, desktop_dir)
+-            icon_name = "delete" if os.path.exists(desktop_path) else "desktop"
+-            text = _("Remove from Desktop") if os.path.exists(desktop_path) else _("Add to Desktop")
+-            desktop_action = menu.addAction(self._get_safe_icon(icon_name), text)
+-            desktop_action.triggered.connect(
+-                lambda: self.remove_steam_from_desktop(game_card.name)
+-                if os.path.exists(desktop_path)
+-                else self.add_steam_to_desktop(game_card.name, game_card.appid)
+-            )
+-            menu_path = self._get_steam_menu_shortcut_path(game_card.name)
+-            icon_name = "delete" if os.path.exists(menu_path) else "menu"
+-            text = _("Remove from Menu") if os.path.exists(menu_path) else _("Add to Menu")
+-            menu_action = menu.addAction(self._get_safe_icon(icon_name), text)
+-            menu_action.triggered.connect(
+-                lambda: self.remove_steam_from_menu(game_card.name)
+-                if os.path.exists(menu_path)
+-                else self.add_steam_to_menu(game_card.name, game_card.appid)
+-            )
+-            open_folder_action = menu.addAction(self._get_safe_icon("search"), _("Open Game Folder"))
+-            open_folder_action.triggered.connect(
+-                lambda: QTimer.singleShot(
+-                    0,
+-                    lambda: self.open_steam_game_folder(game_card.appid)
+-                )
+-            )
+             edit_action = menu.addAction(self._get_safe_icon("edit"), _("Edit Shortcut"))
+             edit_action.triggered.connect(
+                 lambda: self.edit_game_shortcut(
+@@ -786,54 +703,12 @@ class ContextMenuManager:
+             )
+ 
+         if game_card.game_source == "portproton":
+-            desktop_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
+-            desktop_path = self._get_shortcut_path(game_card.name, desktop_dir)
+-            icon_name = "delete" if os.path.exists(desktop_path) else "desktop"
+-            text = _("Remove from Desktop") if os.path.exists(desktop_path) else _("Add to Desktop")
+-            desktop_action = menu.addAction(self._get_safe_icon(icon_name), text)
+-            desktop_action.triggered.connect(
+-                lambda: self.remove_from_desktop(game_card.name)
+-                if os.path.exists(desktop_path)
+-                else self.add_to_desktop(game_card.name, game_card.exec_line)
+-            )
+             edit_action = menu.addAction(self._get_safe_icon("edit"), _("Edit Shortcut"))
+             edit_action.triggered.connect(
+                 lambda: self.edit_game_shortcut(game_card.name, game_card.exec_line, game_card.cover_path)
+             )
+             delete_action = menu.addAction(self._get_safe_icon("delete"), _("Delete from PortProton"))
+             delete_action.triggered.connect(lambda: self.delete_game(game_card.name, game_card.exec_line))
+-            open_folder_action = menu.addAction(self._get_safe_icon("search"), _("Open Game Folder"))
+-            open_folder_action.triggered.connect(
+-                lambda: QTimer.singleShot(
+-                    0,
+-                    lambda: self.open_game_folder(game_card.name, game_card.exec_line)
+-                )
+-            )
+-            menu_path = self._get_menu_shortcut_path(game_card.name)
+-            icon_name = "delete" if os.path.exists(menu_path) else "menu"
+-            text = _("Remove from Menu") if os.path.exists(menu_path) else _("Add to Menu")
+-            menu_action = menu.addAction(self._get_safe_icon(icon_name), text)
+-            menu_action.triggered.connect(
+-                lambda: self.remove_from_menu(game_card.name)
+-                if os.path.exists(menu_path)
+-                else self.add_to_menu(game_card.name, game_card.exec_line)
+-            )
+-
+-        if (
+-            game_card.game_source in ("portproton", "gog", "egs")
+-            and not is_uninstalled_store_game
+-            and get_steam_home() is not None
+-        ):
+-            is_in_steam = is_game_in_steam(game_card.name)
+-            steam_icon_name = "delete" if is_in_steam else "menu_steam"
+-            steam_text = _("Remove from Steam") if is_in_steam else _("Add to Steam")
+-            steam_action = menu.addAction(self._get_safe_icon(steam_icon_name), steam_text)
+-            steam_action.triggered.connect(
+-                lambda: self.remove_from_steam(game_card.name, game_card.exec_line, game_card.game_source)
+-                if is_in_steam
+-                else self.add_to_steam(game_card.name, game_card.exec_line, game_card.cover_path)
+-            )
+-
+         if build_only:
+             return menu
+ 
+@@ -848,29 +723,11 @@ class ContextMenuManager:
+         source = Path(card.exec_line.removeprefix(NATIVE_URI_PREFIX))
+         data = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
+         managed = str(source.parent) == get_portproton_location() or source.parent == data / "PortProtonQt/native_games"
+-        desktop = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
+-        for directory, add_text, remove_text, icon in (
+-            (desktop, _("Add to Desktop"), _("Remove from Desktop"), "desktop"),
+-            (self._get_applications_dir() if managed else "", _("Add to Menu"), _("Remove from Menu"), "menu"),
+-        ):
+-            if not directory:
+-                continue
+-            exists = (Path(directory) / source.name).is_file()
+-            action = menu.addAction(self._get_safe_icon("delete" if exists else icon), remove_text if exists else add_text)
+-            action.triggered.connect(lambda _checked=False, target=directory: self._toggle_native_shortcut(card.exec_line, target))
+-        if get_steam_home() is not None:
+-            is_in_steam = is_game_in_steam(card.name)
+-            action = menu.addAction(self._get_safe_icon("delete" if is_in_steam else "menu_steam"),
+-                                    _("Remove from Steam") if is_in_steam else _("Add to Steam"))
+-            action.triggered.connect(lambda: self.remove_from_steam(card.name, card.exec_line, "native")
+-                                     if is_in_steam else self.add_to_steam(card.name, card.exec_line, card.cover_path))
+         action = menu.addAction(self._get_safe_icon("edit"), _("Edit Shortcut"))
+         action.triggered.connect(lambda: self._edit_native_shortcut(card))
+         if managed:
+             action = menu.addAction(self._get_safe_icon("delete"), _("Delete"))
+             action.triggered.connect(lambda: self.delete_game(card.name, card.exec_line))
+-            action = menu.addAction(self._get_safe_icon("search"), _("Open Game Folder"))
+-            action.triggered.connect(lambda: self.parent.detail_page_manager._open_executable_folder(card.exec_line))
+ 
+     def _toggle_native_shortcut(self, exec_line: str, directory: str) -> None:
+         source = Path(exec_line.removeprefix(NATIVE_URI_PREFIX))
+@@ -907,7 +764,6 @@ class ContextMenuManager:
+         source = card.exec_line.removeprefix(NATIVE_URI_PREFIX)
+         dialog = AddGameDialog(parent=self.parent, theme=self.theme, edit_mode=True,
+                                game_name=card.name, exe_path=source, cover_path=card.cover_path)
+-        dialog.add_to_steam_checkbox.setChecked(is_game_in_steam(card.name))
+         if dialog.exec() != QDialog.DialogCode.Accepted:
+             return
+         name = dialog.nameEdit.text().strip()
+@@ -925,11 +781,6 @@ class ContextMenuManager:
+                 if os.path.abspath(cover) != str(target):
+                     self._remove_old_cover_files(directory)
+                     shutil.copyfile(cover, target)
+-            if dialog.add_to_steam_checkbox.isChecked():
+-                if not is_game_in_steam(card.name):
+-                    self.add_to_steam(name, card.exec_line, cover)
+-            elif is_game_in_steam(card.name):
+-                self.remove_from_steam(card.name, card.exec_line, "native")
+             self.parent.refreshGames()
+         except OSError as error:
+             logger.warning("Cannot edit native metadata: %s", error)
+@@ -1770,13 +1621,6 @@ class ContextMenuManager:
+                     dialog.last_cover_path = target + dialog.last_cover_path[len(source):]
+             if exe_path != new_exe_path:
+                 self._relocate_shortcut_statistics(exe_path, new_exe_path)
+-            saved_entry = parse_desktop_entry(new_desktop_path)
+-            updated_exec_line = new_exe_path
+-            if saved_entry:
+-                parsed_exec = saved_entry.get("Exec", saved_entry.get("exec", "")).strip()
+-                if parsed_exec:
+-                    updated_exec_line = parsed_exec
+-
+             # Check if new_cover_path is a URL by checking for common image extensions
+             has_image_extension = any(new_cover_path.lower().endswith(ext) for ext in COVER_IMAGE_EXTENSIONS)
+ 
+@@ -1825,42 +1669,6 @@ class ContextMenuManager:
+                     )
+                     return
+ 
+-            old_menu_path = self._get_menu_shortcut_path(game_name)
+-            new_menu_path = self._get_menu_shortcut_path(new_name)
+-            desktop_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
+-            old_desktop_path = self._get_shortcut_path(game_name, desktop_dir)
+-            new_desktop_path_target = self._get_shortcut_path(new_name, desktop_dir)
+-
+-            if game_name != new_name:
+-                if os.path.exists(old_menu_path):
+-                    self.remove_from_menu(game_name)
+-                if os.path.exists(old_desktop_path):
+-                    self.remove_from_desktop(game_name)
+-                if is_game_in_steam(game_name):
+-                    self.remove_from_steam(game_name, new_exe_path, "portproton")
+-
+-            if dialog.add_to_menu_checkbox.isChecked():
+-                if exe_path != new_exe_path or not os.path.exists(new_menu_path):
+-                    self.add_to_menu(new_name, updated_exec_line)
+-            elif os.path.exists(new_menu_path):
+-                self.remove_from_menu(new_name)
+-
+-            if dialog.add_to_desktop_checkbox.isChecked():
+-                if exe_path != new_exe_path or not os.path.exists(new_desktop_path_target):
+-                    self.add_to_desktop(new_name, updated_exec_line)
+-            elif os.path.exists(new_desktop_path_target):
+-                self.remove_from_desktop(new_name)
+-
+-            is_in_steam = is_game_in_steam(new_name)
+-            if dialog.add_to_steam_checkbox.isChecked():
+-                if is_in_steam and exe_path != new_exe_path:
+-                    self.remove_from_steam(new_name, old_exec_line, "portproton")
+-                    is_in_steam = False
+-                if not is_in_steam:
+-                    self.add_to_steam(new_name, updated_exec_line, new_cover_path)
+-            elif is_in_steam:
+-                self.remove_from_steam(new_name, updated_exec_line, "portproton")
+-
+             if hasattr(self.parent, "_replace_game_from_desktop_file"):
+                 self.parent._replace_game_from_desktop_file(
+                     new_desktop_path,
+@@ -1962,56 +1770,6 @@ class ContextMenuManager:
+                 )
+             )
+ 
+-    def open_game_folder(self, game_name, exec_line):
+-        """
+-        Opens the folder containing the game's executable.
+-
+-        Args:
+-            game_name: The display name of the game.
+-            exec_line: The executable command line.
+-        """
+-        if not self._check_portproton():
+-            return
+-        exec_line = self._get_exec_line(game_name, exec_line)
+-        if not exec_line:
+-            return
+-        exe_path = self._parse_exe_path(exec_line, game_name)
+-        if not exe_path:
+-            return
+-        try:
+-            folder_path = os.path.dirname(os.path.abspath(exe_path))
+-            QDesktopServices.openUrl(QUrl.fromLocalFile(folder_path))
+-        except Exception as e:
+-            self.signals.show_warning_dialog.emit(
+-                _("Error"),
+-                _("Failed to open folder: {error}").format(error=str(e))
+-            )
+-
+-    def open_steam_game_folder(self, appid: int | str) -> None:
+-        """Open Steam game installation folder by appid."""
+-        appid_str = str(appid).strip()
+-        if not appid_str:
+-            return
+-        steam_home = get_steam_home()
+-        if steam_home is None:
+-            return
+-        for lib in get_steam_libs(steam_home):
+-            manifest = lib / "steamapps" / f"appmanifest_{appid_str}.acf"
+-            if not manifest.exists():
+-                continue
+-            data = safe_vdf_load(manifest)
+-            install_dir = data.get("AppState", {}).get("installdir")
+-            if not install_dir:
+-                return
+-            folder_path = lib / "steamapps" / "common" / install_dir
+-            if not folder_path.exists():
+-                return
+-            linux_subdir = folder_path / f"{install_dir}_linux"
+-            if linux_subdir.exists():
+-                folder_path = linux_subdir
+-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder_path)))
+-            return
+-
+ class CustomLineEdit(QLineEdit):
+ 
+     def __init__(self, *args, theme=None, **kwargs):
+diff --git a/portprotonqt/detail_pages/__init__.py b/portprotonqt/detail_pages/__init__.py
+--- a/portprotonqt/detail_pages/__init__.py
++++ b/portprotonqt/detail_pages/__init__.py
+@@ -16,10 +16,8 @@ from PySide6.QtWidgets import (
+     QBoxLayout,
+     QSizePolicy,
+ )
+-from PySide6.QtCore import Qt, QUrl, QTimer, QProcess, QProcessEnvironment
+-from PySide6.QtGui import QDesktopServices
++from PySide6.QtCore import Qt, QTimer, QProcess, QProcessEnvironment
+ 
+-from portprotonqt.native_games import get_native_launch, load_native_settings
+ 
+ from portprotonqt.detail_pages.widgets import (
+     create_scroll_area,
+@@ -61,9 +59,6 @@ from portprotonqt.icon_extractor import get_exe_icon_cache_path
+ from portprotonqt.steam_api import (
+     get_local_steam_cover,
+     get_steam_compat_tool,
+-    get_steam_home,
+-    get_steam_libs,
+-    safe_vdf_load,
+ )
+ from portprotonqt.time_utils import format_playtime
+ 
+@@ -647,17 +642,9 @@ class DetailPageManager:
+                 )
+             )
+             buttons_layout.addWidget(edit_button)
+-        if str(game_source).lower() == "steam" and appid:
+-            open_folder_button = self._make_action_button(
+-                _("Open Folder"),
+-                self.main_window.theme_manager.get_icon("search", as_path=True),
+-            )
+-            open_folder_button.clicked.connect(
+-                lambda: self._open_steam_game_folder(str(appid))
+-            )
+-            buttons_layout.addWidget(open_folder_button)
+-        elif (
++        if (
+             str(game_source).lower() not in {"gog", "egs", "native"}
++            and not (str(game_source).lower() == "steam" and appid)
+             and not self._has_game_shortcut(game_name)
+         ):
+             add_button = self._make_action_button(
+@@ -682,13 +669,6 @@ class DetailPageManager:
+             log_button.clicked.connect(lambda: self.toggleDebugLog(exec_line, log_button))
+             buttons_layout.addWidget(log_button)
+             self._debug_log_button = log_button
+-            data_home = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
+-            if os.path.dirname(exec_line.removeprefix("native://")) in (
+-                getattr(self.main_window, "portproton_location", None), os.path.join(data_home, "PortProtonQt/native_games")
+-            ):
+-                folder_button = self._make_action_button(_("Open Folder"), self.main_window.theme_manager.get_icon("search", as_path=True))
+-                folder_button.clicked.connect(lambda: self._open_executable_folder(exec_line))
+-                buttons_layout.addWidget(folder_button)
+         elif str(game_source).lower() == "portproton":
+             self._add_portproton_buttons(buttons_layout, exec_line)
+         elif (
+@@ -724,14 +704,6 @@ class DetailPageManager:
+             )
+             buttons_layout.addWidget(log_button)
+             self._debug_log_button = log_button
+-            folder_button = self._make_action_button(
+-                _("Open Folder"),
+-                self.main_window.theme_manager.get_icon("search", as_path=True),
+-            )
+-            folder_button.clicked.connect(
+-                lambda: self._open_executable_folder(store_exe)
+-            )
+-            buttons_layout.addWidget(folder_button)
+         elif str(game_source).lower() == "steam" and appid:
+             try:
+                 compat_tool = get_steam_compat_tool(int(appid))
+@@ -782,15 +754,6 @@ class DetailPageManager:
+         buttons_layout.addWidget(log_button)
+         self._debug_log_button = log_button
+ 
+-        open_folder_button = self._make_action_button(
+-            _("Open Folder"),
+-            self.main_window.theme_manager.get_icon("search", as_path=True),
+-        )
+-        open_folder_button.clicked.connect(
+-            lambda: self._open_portproton_game_folder(exec_line)
+-        )
+-        buttons_layout.addWidget(open_folder_button)
+-
+     def _add_steam_settings_button(self, buttons_layout: FlowLayout, exec_line: str, appid: str) -> None:
+         """Add only settings button for Steam games."""
+         # Create fake exe path in steam_scripts folder
+@@ -815,58 +778,6 @@ class DetailPageManager:
+         """Get file path from exec line."""
+         return extract_exec_target_path(exec_line)
+ 
+-    def _open_steam_game_folder(self, appid: str) -> None:
+-        """Open Steam game installation folder by appid."""
+-        steam_home = get_steam_home()
+-        if steam_home is None:
+-            return
+-
+-        for lib in get_steam_libs(steam_home):
+-            manifest = lib / "steamapps" / f"appmanifest_{appid}.acf"
+-            if not manifest.exists():
+-                continue
+-            data = safe_vdf_load(manifest)
+-            install_dir = data.get("AppState", {}).get("installdir")
+-            if not install_dir:
+-                return
+-            folder_path = lib / "steamapps" / "common" / install_dir
+-            if not folder_path.exists():
+-                return
+-            linux_subdir = folder_path / f"{install_dir}_linux"
+-            if linux_subdir.exists():
+-                folder_path = linux_subdir
+-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder_path)))
+-            return
+-
+-    def _open_portproton_game_folder(self, exec_line: str) -> None:
+-        """Open folder containing the PortProton game executable."""
+-        file_to_check = self._get_file_from_exec(exec_line)
+-        self._open_executable_folder(file_to_check)
+-
+-    def _open_executable_folder(self, exe_path: str | None) -> None:
+-        """Open the folder containing an executable."""
+-        if not exe_path:
+-            return
+-        if exe_path.startswith("native://"):
+-            try:
+-                desktop_path = exe_path.removeprefix("native://")
+-                settings = load_native_settings(desktop_path)
+-                command, directory = get_native_launch(desktop_path)
+-                executable = next((part for part in reversed(command)
+-                                   if os.path.isabs(part) and os.path.isfile(part) and os.access(part, os.X_OK)), None)
+-                folder_path = os.path.dirname(executable) if executable else settings.get("Path", "")
+-                if not folder_path or not os.path.isdir(folder_path):
+-                    raise ValueError("Game directory is not available")
+-            except Exception as error:
+-                logger.warning("Cannot resolve native game folder: %s", error)
+-                QMessageBox.warning(self.main_window, _("Error"), str(error))
+-                return
+-        else:
+-            if not os.path.exists(exe_path):
+-                return
+-            folder_path = os.path.dirname(os.path.abspath(exe_path))
+-        QDesktopServices.openUrl(QUrl.fromLocalFile(folder_path))
+-
+     def _has_game_shortcut(self, game_name: str) -> bool:
+         """Check whether game has a desktop shortcut in PortProton location."""
+         context_menu_manager = getattr(self.main_window, "context_menu_manager", None)
+@@ -1523,17 +1434,8 @@ class DetailPageManager:
+         msg_box = QMessageBox(self.main_window)
+         msg_box.setWindowTitle(_("Log Saved"))
+         msg_box.setText(_("Debug log saved to:") + f"\n{log_file}")
+-        msg_box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Open)
+-        msg_box.button(QMessageBox.StandardButton.Open).setText(_("Open Folder"))
+-
+-        result = msg_box.exec()
+-
+-        if result == QMessageBox.StandardButton.Open:
+-            log_folder = os.path.dirname(log_file)
+-            try:
+-                QDesktopServices.openUrl(QUrl.fromLocalFile(log_folder))
+-            except Exception as e:
+-                logger.error("Failed to open folder %s: %s", log_folder, e)
++        msg_box.setStandardButtons(QMessageBox.StandardButton.Ok)
++        msg_box.exec()
+ 
+     def _startDebugTimer(self) -> None:
+         """Start timer to periodically read debug output."""
+diff --git a/portprotonqt/dialogs/base.py b/portprotonqt/dialogs/base.py
+--- a/portprotonqt/dialogs/base.py
++++ b/portprotonqt/dialogs/base.py
+@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
+     QDialog, QFormLayout, QHBoxLayout, QLabel, QVBoxLayout,
+     QProgressBar, QSizePolicy, QWidget, QCheckBox, QProgressDialog, QScrollArea, QLineEdit, QApplication, QMessageBox
+ )
+-from PySide6.QtCore import Qt, QObject, Signal, QTimer, QStandardPaths, QSize, QThread
++from PySide6.QtCore import Qt, QObject, Signal, QTimer, QThread
+ import psutil
+ import orjson
+ import pefile
+@@ -31,7 +31,6 @@ from portprotonqt.config import (
+     ui_config,
+ )
+ from portprotonqt.config.portproton import get_custom_icon_path, resolve_custom_data_dir
+-from portprotonqt.native_games import create_native_desktop_file, is_native_executable
+ from portprotonqt.logger import get_logger
+ from portprotonqt.native_media import load_image
+ from portprotonqt.theme_manager import ThemeManager
+@@ -447,48 +446,6 @@ class AddGameDialog(DraggableDialog):
+         icon_row.addWidget(icon_browse)
+         layout.addRow(icon_label, icon_row)
+ 
+-        self.add_to_steam_checkbox = QCheckBox()
+-        self.add_to_menu_checkbox = QCheckBox()
+-        self.add_to_desktop_checkbox = QCheckBox()
+-        self.add_to_steam_checkbox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+-        self.add_to_menu_checkbox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+-        self.add_to_desktop_checkbox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+-        icon = theme_manager.get_icon("menu_steam")
+-        if isinstance(icon, QIcon):
+-            self.add_to_steam_checkbox.setIcon(icon)
+-        icon = theme_manager.get_icon("menu")
+-        if isinstance(icon, QIcon):
+-            self.add_to_menu_checkbox.setIcon(icon)
+-        icon = theme_manager.get_icon("desktop")
+-        if isinstance(icon, QIcon):
+-            self.add_to_desktop_checkbox.setIcon(icon)
+-        self.add_to_steam_checkbox.setIconSize(QSize(20, 20))
+-        self.add_to_menu_checkbox.setIconSize(QSize(20, 20))
+-        self.add_to_desktop_checkbox.setIconSize(QSize(20, 20))
+-        self.add_to_steam_checkbox.setVisible(steam_appid is None)
+-        options_layout = QHBoxLayout()
+-        options_layout.setSpacing(12)
+-        options_layout.addWidget(self.add_to_steam_checkbox)
+-        options_layout.addWidget(self.add_to_menu_checkbox)
+-        options_layout.addWidget(self.add_to_desktop_checkbox)
+-        options_layout.addStretch()
+-        options_widget = QWidget(self)
+-        options_widget.setLayout(options_layout)
+-        options_widget.setVisible(steam_appid is None)
+-        options_label = QLabel(_("Add shortcut to:"))
+-        options_label.setStyleSheet(self.theme.PARAMS_TITLE_STYLE)
+-        options_label.setVisible(steam_appid is None)
+-        if steam_appid is None:
+-            layout.addRow(options_label, options_widget)
+-
+-        current_name = game_name.strip() if game_name else self.nameEdit.text().strip()
+-        self.add_to_steam_checkbox.setChecked(self._steam_shortcut_exists(current_name))
+-        self.add_to_menu_checkbox.setChecked(self._menu_shortcut_exists(current_name))
+-        self.add_to_desktop_checkbox.setChecked(self._desktop_shortcut_exists(current_name))
+-        if not edit_mode and is_native_executable(self.exeEdit.text().strip()):
+-            self.add_to_menu_checkbox.setChecked(True)
+-            self.add_to_desktop_checkbox.setChecked(True)
+-
+         self.coverPreview = QLabel(self)
+         self.coverPreview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+         self.coverPreview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+@@ -535,27 +492,6 @@ class AddGameDialog(DraggableDialog):
+         self.init_keyboard()
+         QTimer.singleShot(0, lambda: self.nameEdit.setFocus())
+ 
+-    def _steam_shortcut_exists(self, game_name):
+-        """Check whether the game already exists in Steam shortcuts."""
+-        if not game_name:
+-            return False
+-        from portprotonqt.steam_api import is_game_in_steam
+-        return is_game_in_steam(game_name)
+-
+-    def _menu_shortcut_exists(self, game_name):
+-        """Check whether the game .desktop shortcut exists in applications menu."""
+-        if not game_name:
+-            return False
+-        applications_dir = os.path.join(os.path.expanduser("~"), ".local", "share", "applications")
+-        return os.path.exists(os.path.join(applications_dir, f"{game_name}.desktop"))
+-
+-    def _desktop_shortcut_exists(self, game_name):
+-        """Check whether the game .desktop shortcut exists on the Desktop."""
+-        if not game_name:
+-            return False
+-        desktop_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
+-        return os.path.exists(os.path.join(desktop_dir, f"{game_name}.desktop"))
+-
+     def init_keyboard(self):
+         """Initialize virtual keyboard."""
+         self.keyboard = VirtualKeyboard(self, theme=self.theme, button_width=40)
+@@ -626,7 +562,7 @@ class AddGameDialog(DraggableDialog):
+             from portprotonqt.dialogs.file_explorer import FileExplorer
+             initial_path = os.path.dirname(self.last_exe_path) if self.last_exe_path and os.path.isfile(self.last_exe_path) else None
+             def file_filter(path: str) -> bool:
+-                return path.lower().endswith(LAUNCH_FILE_EXTENSIONS) or is_native_executable(path)
++                return path.lower().endswith(LAUNCH_FILE_EXTENSIONS)
+ 
+             file_explorer = FileExplorer(self, file_filter=file_filter, initial_path=initial_path)
+             file_explorer.file_signal.file_selected.connect(self.onExeSelected)
+@@ -968,12 +904,9 @@ class AddGameDialog(DraggableDialog):
+         if not name:
+             return None, None
+ 
+-        if is_native_executable(exe_path):
+-            cover = self.last_cover_path or self.coverEdit.text().strip()
+-            result = create_native_desktop_file(exe_path, name, cover)
+-            if result is None:
+-                QMessageBox.warning(self, _("Error"), _("Failed to create shortcut: {name}").format(name=name))
+-            return result or (None, None)
++        if not exe_path.lower().endswith(LAUNCH_FILE_EXTENSIONS):
++            QMessageBox.warning(self, _("Error"), _("Select a supported Windows executable or disc image."))
++            return None, None
+ 
+         if exe_path.lower().endswith(DISC_IMAGE_EXTENSIONS):
+             parent_widget = cast("MainWindow | None", self.parentWidget())
+diff --git a/portprotonqt/dialogs/proton_manager.py b/portprotonqt/dialogs/proton_manager.py
+--- a/portprotonqt/dialogs/proton_manager.py
++++ b/portprotonqt/dialogs/proton_manager.py
+@@ -29,7 +29,6 @@ from portprotonqt.dialogs.wine_loader import (
+ from portprotonqt.dialogs.wine_downloader import DownloadThread
+ from portprotonqt.dialogs.wine_extractor import ExtractionThread
+ from portprotonqt.preloader import Preloader
+-from portprotonqt.steam_api import get_steam_compatibilitytools_dir, get_steam_home, get_steam_libs
+ 
+ logger = get_logger(__name__)
+ theme_manager = ThemeManager()
+@@ -316,7 +315,7 @@ class ProtonManager(DraggableDialog):
+             filtered_entries = self.filter_entries_by_cpu_level(entries, source_name)
+             if filtered_entries:
+                 tabs.append((source_name, sorted(filtered_entries, key=version_sort_key)))
+-        tabs.sort(key=lambda item: (item[0] != 'proton_lg', item[0]))
++        tabs.sort(key=lambda item: (item[0] != 'DroidDeck-Proton', item[0] != 'proton_lg', item[0]))
+         self.selected_assets.clear()
+         self.tab_widget.clear()
+         self._wine_tab_queue = tabs
+@@ -365,14 +364,8 @@ class ProtonManager(DraggableDialog):
+             filtered_entries = self.filter_entries_by_cpu_level(entries, source_key)
+             if filtered_entries:
+                 tabs_dict[source_key] = filtered_entries
+-        if 'proton_lg' in tabs_dict:
+-            if self.create_tab_from_entries('proton_lg', tabs_dict['proton_lg']):
+-                pass
+-            del tabs_dict['proton_lg']
+-        for source_key in sorted(tabs_dict.keys()):
+-            entries = tabs_dict[source_key]
+-            if self.create_tab_from_entries(source_key, entries):
+-                pass
++        for source_key in sorted(tabs_dict, key=lambda key: (key != 'DroidDeck-Proton', key != 'proton_lg', key)):
++            self.create_tab_from_entries(source_key, tabs_dict[source_key])
+         return True
+ 
+     def filter_entries_by_cpu_level(self, entries, source_name):
+@@ -551,26 +544,9 @@ class ProtonManager(DraggableDialog):
+             expected_dir = os.path.join(dist_path, dirname)
+             if os.path.exists(expected_dir):
+                 return True
+-        if self.should_install_to_dist(source_name, asset_filename):
+-            return False
+-        steam_dir = get_steam_compatibilitytools_dir()
+-        if steam_dir is None:
+-            return False
+-        return steam_dir.joinpath(name_without_ext).exists()
+-
+-    def should_install_to_dist(self, source_name: str, asset_name: str) -> bool:
+-        source = source_name.lower()
+-        asset = asset_name.lower()
+-        return source == "proton_lg" and (asset.startswith("wine"))
++        return False
+ 
+     def get_download_extract_dir(self, asset_data: dict) -> str:
+-        install_to_dist = self.should_install_to_dist(
+-            asset_data['source_name'], asset_data['asset_name']
+-        )
+-        if not install_to_dist and ui_config.get_download_wine_to_steam():
+-            steam_dir = get_steam_compatibilitytools_dir()
+-            if steam_dir is not None:
+-                return str(steam_dir)
+         portproton_location = self.portproton_location
+         if portproton_location is None:
+             return ""
+@@ -631,17 +607,6 @@ class ProtonManager(DraggableDialog):
+         installed_versions = []
+         seen_paths = set()
+         version_dirs = [dist_path]
+-        if not ui_config.get_disable_steam_proton_scanning():
+-            steam_dir = get_steam_compatibilitytools_dir()
+-            if steam_dir is not None:
+-                version_dirs.append(str(steam_dir))
+-            steam_home = get_steam_home()
+-            if steam_home is not None:
+-                for steam_lib in get_steam_libs(steam_home):
+-                    common_dir = steam_lib / "steamapps" / "common"
+-                    if common_dir.is_dir():
+-                        version_dirs.append(str(common_dir))
+-
+         for version_dir in version_dirs:
+             for version_name in os.listdir(version_dir):
+                 version_path = os.path.join(version_dir, version_name)
+diff --git a/portprotonqt/dialogs/settings_dialog.py b/portprotonqt/dialogs/settings_dialog.py
+--- a/portprotonqt/dialogs/settings_dialog.py
++++ b/portprotonqt/dialogs/settings_dialog.py
+@@ -248,9 +248,6 @@ class ExeSettingsDialog(
+ 
+         self.setup_ui()
+         if self.user_conf:
+-            self.open_ppdb_button.clicked.disconnect()
+-            self.open_ppdb_button.setText(_("Edit user.conf"))
+-            self.open_ppdb_button.clicked.connect(self.open_user_conf)
+             self.clear_ppdb_button.clicked.disconnect()
+             self.clear_ppdb_button.setText(_("Clear All"))
+             self.clear_ppdb_button.clicked.connect(self.clear_user_conf)
+@@ -586,21 +583,22 @@ class ExeSettingsDialog(
+ 
+         button_layout = QHBoxLayout()
+         self.cancel_button = AutoSizeButton(_("Close"), icon=ThemeManager().get_icon("cancel", as_path=True))
+-        self.open_ppdb_button = AutoSizeButton(_("Edit PPDB"), icon=ThemeManager().get_icon("folder", as_path=True))
+         self.clear_ppdb_button = AutoSizeButton(_("Clear PPDB"), icon=ThemeManager().get_icon("delete", as_path=True))
+         self.cancel_button.setStyleSheet(self.theme.ACTION_BUTTON_STYLE)
+-        self.open_ppdb_button.setStyleSheet(self.theme.ACTION_BUTTON_STYLE)
+         self.clear_ppdb_button.setStyleSheet(self.theme.ACTION_BUTTON_STYLE)
+         self.cancel_button.installEventFilter(self)
+-        self.open_ppdb_button.installEventFilter(self)
+         self.clear_ppdb_button.installEventFilter(self)
+         button_layout.addWidget(self.cancel_button)
+-        button_layout.addWidget(self.open_ppdb_button)
++        if self.user_conf:
++            self.open_ppdb_button = AutoSizeButton(_("Edit user.conf"), icon=ThemeManager().get_icon("folder", as_path=True))
++            self.open_ppdb_button.setStyleSheet(self.theme.ACTION_BUTTON_STYLE)
++            self.open_ppdb_button.installEventFilter(self)
++            self.open_ppdb_button.clicked.connect(self.open_user_conf)
++            button_layout.addWidget(self.open_ppdb_button)
+         button_layout.addWidget(self.clear_ppdb_button)
+         self.main_layout.addLayout(button_layout)
+ 
+         self.cancel_button.clicked.connect(self.reject)
+-        self.open_ppdb_button.clicked.connect(self.open_ppdb_file)
+         self.clear_ppdb_button.clicked.connect(self.clear_ppdb_file)
+         self._install_line_edit_event_filters()
+ 
+@@ -762,31 +760,6 @@ class ExeSettingsDialog(
+         self.settings_loading = False
+         self._connect_autosave()
+ 
+-    def open_ppdb_file(self):
+-        """Open the PPDB file for the current executable."""
+-        if not self.exe_path:
+-            QMessageBox.critical(self, _("Error"), _("Executable path is not available."))
+-            return
+-
+-        db_path = self.exe_path + ".ppdb"
+-        if self.game_source == "native":
+-            try:
+-                settings = load_native_settings(self.exe_path)
+-                db_path = str(get_native_ppdb_path(self.exe_path, settings))
+-                if not os.path.exists(db_path):
+-                    save_native_settings(self.exe_path, {})
+-            except Exception as error:
+-                logger.warning("Cannot create native PPDB: %s", error)
+-                QMessageBox.critical(self, _("Error"), str(error))
+-                return
+-
+-        if not os.path.exists(db_path):
+-            QMessageBox.critical(self, _("Error"), _("PPDB file does not exist at: ") + db_path)
+-            return
+-
+-        if not QDesktopServices.openUrl(QUrl.fromLocalFile(db_path)):
+-            QMessageBox.critical(self, _("Error"), _("Failed to open PPDB file:\n") + db_path)
+-
+     def open_user_conf(self) -> None:
+         user_conf = os.path.join(cast(str, self.portproton_path), "data", "user.conf")
+         if not os.path.exists(user_conf):
+diff --git a/portprotonqt/dialogs/settings_gamescope.py b/portprotonqt/dialogs/settings_gamescope.py
+--- a/portprotonqt/dialogs/settings_gamescope.py
++++ b/portprotonqt/dialogs/settings_gamescope.py
+@@ -80,7 +80,6 @@ GAMESCOPE_TOGGLE_SPECS = [
+     ('hdr_debug_force_support', _("Force HDR support")),
+     ('hdr_debug_force_output', _("Force HDR10 PQ output")),
+     ('hdr_debug_heatmap', _("HDR luminance heatmap")),
+-    ('mangoapp', _("Enable mangoapp overlay")),
+     ('adaptive_sync', _("Enable adaptive sync")),
+ ]
+ 
+@@ -200,7 +199,7 @@ GAMESCOPE_TOGGLE_CATEGORIES = {
+         'hdr_debug_force_output', 'hdr_debug_heatmap',
+     ],
+     _("Overlay"): [
+-        'mangoapp', 'adaptive_sync',
++        'adaptive_sync',
+     ],
+ }
+ 
+@@ -217,7 +216,6 @@ GAMESCOPE_TOGGLE_DESCRIPTIONS = {
+     'hdr_debug_force_support': _("Force support for HDR even if the display doesn't support it"),
+     'hdr_debug_force_output': _("Force output to HDR10 PQ even if unsupported (will look wrong)"),
+     'hdr_debug_heatmap': _("Display heatmap-style debug view of HDR luminance in nits"),
+-    'mangoapp': _("Launch with the mangoapp (mangohud) performance overlay enabled"),
+     'adaptive_sync': _("Enable adaptive sync if available (variable rate refresh)"),
+ }
+ 
+@@ -235,7 +233,7 @@ GAMESCOPE_BUTTON_PRESETS = {
+         'toggles': set(),
+     },
+     'performance': {
+-        'args': '--rt --mangoapp',
++        'args': '--rt',
+         'toggles': {'adaptive_sync'},
+     },
+     'clear': {
+diff --git a/portprotonqt/dialogs/wine_loader.py b/portprotonqt/dialogs/wine_loader.py
+--- a/portprotonqt/dialogs/wine_loader.py
++++ b/portprotonqt/dialogs/wine_loader.py
+@@ -12,6 +12,35 @@ from portprotonqt.logger import get_logger
+ 
+ logger = get_logger(__name__)
+ 
++DROIDDECK_REPO = "Droid-Deck/DroidDeck-Proton"
++
++
++def load_droiddeck_proton(session):
++    """Load recent published DroidDeck-Proton archives for the version manager."""
++    try:
++        response = session.get(
++            f"https://api.github.com/repos/{DROIDDECK_REPO}/releases",
++            params={"per_page": 30},
++            timeout=5,
++        )
++        response.raise_for_status()
++        entries = []
++        for release in response.json():
++            if release["draft"]:
++                continue
++            for asset in release["assets"]:
++                name = asset["name"]
++                url = asset["browser_download_url"]
++                if not name.startswith("DroidDeck-Proton-") or not name.endswith((".tar.gz", ".tar.xz")):
++                    continue
++                if not url.startswith(f"https://github.com/{DROIDDECK_REPO}/releases/download/"):
++                    continue
++                entries.append({"name": name, "url": url, "size_human": f"{asset['size'] / 1024**2:.1f} MiB"})
++        return entries
++    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
++        logger.warning("Could not load DroidDeck-Proton releases: %s", error)
++        return []
++
+ 
+ def get_directory_size(path: str) -> str:
+     try:
+@@ -120,6 +149,9 @@ class WineLoadingThread(QThread):
+                 with open(temp_path, 'rb') as f:
+                     metadata = orjson.loads(f.read())
+ 
++                if entries := load_droiddeck_proton(session):
++                    metadata["DroidDeck-Proton"] = entries
++
+                 logger.info(f"Successfully loaded JSON metadata with {len(metadata)} entries")
+                 self.loading_complete.emit(metadata)
+             finally:
+diff --git a/portprotonqt/game_card.py b/portprotonqt/game_card.py
+--- a/portprotonqt/game_card.py
++++ b/portprotonqt/game_card.py
+@@ -344,13 +344,6 @@ class GameCard(AnimatedCard):
+     coverAnimationChecked = Signal(str, int, int, bool)
+     editShortcutRequested = Signal(str, str, str)
+     deleteGameRequested = Signal(str, str)
+-    addToMenuRequested = Signal(str, str)
+-    removeFromMenuRequested = Signal(str)
+-    addToDesktopRequested = Signal(str, str)
+-    removeFromDesktopRequested = Signal(str)
+-    addToSteamRequested = Signal(str, str, str)
+-    removeFromSteamRequested = Signal(str, str)
+-    openGameFolderRequested = Signal(str, str)
+ 
+     def __init__(
+         self, name, description, cover_path, appid, controller_support, exec_line,
+diff --git a/portprotonqt/game_library_manager.py b/portprotonqt/game_library_manager.py
+--- a/portprotonqt/game_library_manager.py
++++ b/portprotonqt/game_library_manager.py
+@@ -962,13 +962,6 @@ class GameLibraryManager:
+         if self.context_menu_manager:
+             card.editShortcutRequested.connect(self.context_menu_manager.edit_game_shortcut)
+             card.deleteGameRequested.connect(self.context_menu_manager.delete_game)
+-            card.addToMenuRequested.connect(self.context_menu_manager.add_to_menu)
+-            card.removeFromMenuRequested.connect(self.context_menu_manager.remove_from_menu)
+-            card.addToDesktopRequested.connect(self.context_menu_manager.add_to_desktop)
+-            card.removeFromDesktopRequested.connect(self.context_menu_manager.remove_from_desktop)
+-            card.addToSteamRequested.connect(self.context_menu_manager.add_to_steam)
+-            card.removeFromSteamRequested.connect(self.context_menu_manager.remove_from_steam)
+-            card.openGameFolderRequested.connect(self.context_menu_manager.open_game_folder)
+ 
+         return card
+ 
+diff --git a/portprotonqt/input_manager/__init__.py b/portprotonqt/input_manager/__init__.py
+--- a/portprotonqt/input_manager/__init__.py
++++ b/portprotonqt/input_manager/__init__.py
+@@ -555,9 +555,9 @@ class InputManager(
+     def handle_fullscreen_slot(self, enable: bool) -> None:
+         try:
+             window = self._parent
+-            if not isinstance(window, QWidget):
++            if not enable or not isinstance(window, QWidget):
+                 return
+-            if enable and not window.isFullScreen():
++            if not window.isFullScreen():
+                 if not window.isFullScreen():
+                     window_config.set_geometry(window.width(), window.height())
+                 window.showFullScreen()
+@@ -565,16 +565,6 @@ class InputManager(
+                 start_animation = getattr(window, "start_boot_animation", None)
+                 if callable(start_animation):
+                     start_animation()
+-            elif not enable and window.isFullScreen():
+-                animation = getattr(window, "boot_animation", None)
+-                if animation is not None:
+-                    animation.finish()
+-                window.showNormal()
+-                width, height = window_config.get_geometry()
+-                if width > 0 and height > 0:
+-                    window.resize(width, height)
+-                self._is_fullscreen = False
+-                window_config.set_geometry(width, height)
+         except Exception as e:
+             logger.error(f"Error in handle_fullscreen_slot: {e}", exc_info=True)
+ 
+diff --git a/portprotonqt/input_manager/dpad.py b/portprotonqt/input_manager/dpad.py
+--- a/portprotonqt/input_manager/dpad.py
++++ b/portprotonqt/input_manager/dpad.py
+@@ -3,7 +3,6 @@ import time
+ from PySide6.QtCore import Qt, Slot
+ from PySide6.QtWidgets import (
+     QApplication,
+-    QCheckBox,
+     QDialog,
+     QListView,
+     QMenu,
+@@ -14,7 +13,6 @@ from PySide6.QtWidgets import (
+ )
+ 
+ from portprotonqt.custom_widgets import AutoSizeButton, NavLabel
+-from portprotonqt.dialogs import AddGameDialog
+ from portprotonqt.game_card import AnimatedCard
+ from portprotonqt.image_utils import FullscreenDialog
+ from portprotonqt.input_manager.constants import (
+@@ -172,28 +170,6 @@ class DpadInputMixin(InputMixin):
+         focusables[0].setFocus(Qt.FocusReason.OtherFocusReason)
+         return True
+ 
+-    def _handle_add_game_checkbox_dpad(self, dialog: AddGameDialog, code: int, value: int) -> bool:
+-        if code not in (PAD_DPAD_X, PAD_AXIS_LEFT_X):
+-            return False
+-        if code == PAD_AXIS_LEFT_X:
+-            if abs(value) < self.dead_zone:
+-                return True
+-            value = 1 if value > self.dead_zone else -1
+-        checkboxes = [
+-            dialog.add_to_steam_checkbox,
+-            dialog.add_to_menu_checkbox,
+-            dialog.add_to_desktop_checkbox,
+-        ]
+-        focused = QApplication.focusWidget()
+-        if not isinstance(focused, QCheckBox) or focused not in checkboxes:
+-            return False
+-        current_index = checkboxes.index(focused)
+-        next_index = current_index + (1 if value > 0 else -1)
+-        if not 0 <= next_index < len(checkboxes):
+-            return False
+-        checkboxes[next_index].setFocus(Qt.FocusReason.OtherFocusReason)
+-        return True
+-
+     def _handle_dialog_dpad(self, active: QWidget, code: int, value: int) -> bool:
+         focused = QApplication.focusWidget()
+         if isinstance(active, QMessageBox) and not isinstance(focused, QTableWidget):
+@@ -202,8 +178,6 @@ class DpadInputMixin(InputMixin):
+             elif code in (PAD_DPAD_X, PAD_DPAD_Y):
+                 active.focusNextChild() if value > 0 else active.focusPreviousChild()
+             return True
+-        if isinstance(active, AddGameDialog) and code in (PAD_DPAD_X, PAD_AXIS_LEFT_X):
+-            return self._handle_add_game_checkbox_dpad(active, code, value)
+         if not isinstance(active, QDialog):
+             return False
+         if code not in (PAD_DPAD_X, PAD_DPAD_Y):
+diff --git a/portprotonqt/input_manager/runtime.py b/portprotonqt/input_manager/runtime.py
+--- a/portprotonqt/input_manager/runtime.py
++++ b/portprotonqt/input_manager/runtime.py
+@@ -269,6 +269,8 @@ class GamepadRuntimeMixin(InputMixin):
+             self.pending_menu_fullscreen_time = current_time + self.guide_combination_timeout
+ 
+     def _handle_emulation_combo(self, button_code: int, value: int) -> bool:
++        if not self.mouse_emulation_enabled:
++            return False
+         emulation_combo = value == 1 and (
+             (button_code in BUTTONS['menu'] and self.start_held) or
+             (button_code == PAD_BUTTON_START and self.select_held)
+diff --git a/portprotonqt/main_window.py b/portprotonqt/main_window.py
+--- a/portprotonqt/main_window.py
++++ b/portprotonqt/main_window.py
+@@ -28,7 +28,6 @@ from portprotonqt.custom_widgets import ClickableLabel, AutoSizeButton, NavLabel
+ from portprotonqt.detail_pages import DetailPageManager
+ from portprotonqt.portproton_api import PortProtonAPI, remove_empty_custom_data_dirs
+ from portprotonqt.gog_api import GOGAPI
+-from portprotonqt.egs_api import EGSAPI
+ from portprotonqt.native_games import NativeLibraryWorker, NATIVE_URI_PREFIX, get_native_launch, is_native_executable, read_native_game
+ from portprotonqt.debug_utils import get_prefix_name
+ from portprotonqt.input_manager import InputManager, MainWindowProtocol
+@@ -365,7 +364,6 @@ class MainWindow(
+         self.launch_exe = launch_exe  # Store launch_exe path
+         self._pending_log_exe: str | None = None
+         self.appimageUpdateWorker: AppImageUpdateWorker | None = None
+-        self.gogdlUpdateWorker: QThread | None = None
+         self.initialCommandWorker: QThread | None = None
+         self.compatibility_report_ready.connect(self._show_compatibility_report)
+ 
+@@ -426,8 +424,6 @@ class MainWindow(
+         # Start watching dist and prefixes directories if they exist
+         QTimer.singleShot(0, self.start_watching_directories)  # Delay to ensure portproton_location is set
+         self.downloader = Downloader(max_workers=4)
+-        self.gog_api = GOGAPI()
+-        self.egs_api = EGSAPI()
+         self.portproton_api = PortProtonAPI(self.downloader)
+         self.autoInstallCustomDataThread = None
+ 
+@@ -502,7 +498,6 @@ class MainWindow(
+             _("PPQT Settings"),
+             _("System"),
+             _("Themes"),
+-            _("Downloads")
+         ]
+         for i, tabName in enumerate(tabs):
+             btn = NavLabel(tabName)
+@@ -568,7 +563,6 @@ class MainWindow(
+             if hidden_system_page:
+                 hidden_system_page.setVisible(False)
+         self.createThemeTab()
+-        self.createGOGDownloadsTab()
+ 
+         self.controlHintsWidget = self.createControlHintsWidget()
+         self.controlHintsWidget.setProperty(
+@@ -582,9 +576,7 @@ class MainWindow(
+         self.restore_state()
+ 
+         self.keyboard = VirtualKeyboard(self, self.theme)
+-        from portprotonqt.system_keyboard import SystemKeyboard
+-        self.system_keyboard = SystemKeyboard(self)
+-        QTimer.singleShot(0, self, self._start_system_keyboard_after_boot)
++        self.system_keyboard = None
+ 
+         self.detail_animations = DetailPageAnimations(self, self.theme)
+         self._animations = {}
+@@ -614,12 +606,6 @@ class MainWindow(
+         self.startup_load_timer.timeout.connect(self.loadGames)
+         self.startup_load_timer.start()
+ 
+-    def _start_system_keyboard_after_boot(self) -> None:
+-        if self.boot_animation is not None:
+-            self.boot_animation.finished.connect(self.system_keyboard.start)
+-        else:
+-            self.system_keyboard.start()
+-
+     def start_boot_animation(self) -> None:
+         """Show the boot page when entering fullscreen."""
+         if not self.isFullScreen() or self.boot_animation is not None:
+@@ -1086,7 +1072,7 @@ class MainWindow(
+                     self.games_loaded.emit(games)
+ 
+                 # Load games from different sources in parallel to prevent blocking
+-                results = {'portproton': [], 'steam': [], 'gog': [], 'egs': [], 'native': []}
++                results = {'portproton': [], 'steam': [], 'native': []}
+                 completed = dict.fromkeys(results, False)
+ 
+                 def check_completion():
+@@ -1103,16 +1089,6 @@ class MainWindow(
+                     completed['steam'] = True
+                     check_completion()
+ 
+-                def gog_callback(games):
+-                    results['gog'] = games
+-                    completed['gog'] = True
+-                    check_completion()
+-
+-                def egs_callback(games):
+-                    results['egs'] = games
+-                    completed['egs'] = True
+-                    check_completion()
+-
+                 def native_callback(games: list[tuple]) -> None:
+                     results['native'] = games
+                     completed['native'] = True
+@@ -1120,12 +1096,10 @@ class MainWindow(
+ 
+                 self._load_portproton_games_async(portproton_callback)
+                 self._load_steam_games_async(steam_callback)
+-                self._load_gog_games_async(gog_callback)
+-                self._load_egs_games_async(egs_callback)
+                 self._load_native_games_async(native_callback)
+             else:
+                 # Load selected sources in parallel.
+-                results = {'portproton': [], 'steam': [], 'gog': [], 'egs': [], 'native': []}
++                results = {'portproton': [], 'steam': [], 'native': []}
+                 selected_sources = set(display_filter.split(","))
+                 completed = {
+                     source: bool(selected_sources & results.keys()) and source not in selected_sources
+@@ -1158,16 +1132,6 @@ class MainWindow(
+                     completed['steam'] = True
+                     check_completion()
+ 
+-                def gog_callback(games):
+-                    results['gog'] = games
+-                    completed['gog'] = True
+-                    check_completion()
+-
+-                def egs_callback(games):
+-                    results['egs'] = games
+-                    completed['egs'] = True
+-                    check_completion()
+-
+                 def native_callback(games: list[tuple]) -> None:
+                     results['native'] = games
+                     completed['native'] = True
+@@ -1175,7 +1139,7 @@ class MainWindow(
+ 
+                 callbacks = {
+                     "portproton": portproton_callback, "steam": steam_callback,
+-                    "gog": gog_callback, "egs": egs_callback, "native": native_callback,
++                    "native": native_callback,
+                 }
+                 for source, callback in callbacks.items():
+                     if not completed[source]:
+@@ -1960,24 +1924,10 @@ class MainWindow(
+ 
+     def openGameDetailPage(self, game_data: dict) -> None:
+         """Open game detail page."""
+-        SoundManager().play("open")
+         exec_line = str(game_data.get("exec_line", ""))
+-        if str(game_data.get("game_source", "")).lower() == "gog":
+-            app_id = str(game_data.get("appid", ""))
+-            if (
+-                exec_line.startswith("gog://install/")
+-                and self.gog_api.is_game_installed(app_id)
+-            ):
+-                game_data = dict(game_data)
+-                game_data["exec_line"] = f"gog://launch/{app_id}"
+-        if str(game_data.get("game_source", "")).lower() == "egs":
+-            app_id = str(game_data.get("appid", ""))
+-            if (
+-                exec_line.startswith("egs://install/")
+-                and self.egs_api.is_game_installed(app_id)
+-            ):
+-                game_data = dict(game_data)
+-                game_data["exec_line"] = f"egs://launch/{app_id}"
++        if exec_line.startswith(("gog://", "egs://")):
++            return
++        SoundManager().play("open")
+         logger.debug(
+             "Opening detail page for %s from stacked index %d",
+             game_data.get("name", ""),
+@@ -1988,9 +1938,6 @@ class MainWindow(
+         detail_exe = extract_exec_target_path(game_data.get("exec_line", ""))
+         if exec_line.startswith(NATIVE_URI_PREFIX):
+             detail_exe = exec_line
+-        elif exec_line.startswith(("gog://launch/", "egs://launch/")):
+-            source, app_id = exec_line.split("://", 1)[0], exec_line.rsplit("/", 1)[-1]
+-            detail_exe = getattr(self, f"{source}_api").get_launch_target(app_id)
+         if pending_log_exe and detail_exe:
+             if detail_exe == pending_log_exe or os.path.abspath(detail_exe) == pending_log_exe:
+                 self._pending_log_exe = None
+@@ -2533,12 +2480,8 @@ class MainWindow(
+         """Resolve a library launch entry to its tracked executable."""
+         if exec_line.startswith(NATIVE_URI_PREFIX):
+             return exec_line.removeprefix(NATIVE_URI_PREFIX)
+-        if exec_line.startswith("gog://launch/"):
+-            app_id = exec_line.rsplit("/", 1)[-1]
+-            return str(self.gog_api.get_launch_target(app_id) or "")
+-        if exec_line.startswith("egs://launch/"):
+-            app_id = exec_line.rsplit("/", 1)[-1]
+-            return str(self.egs_api.get_launch_target(app_id) or "")
++        if exec_line.startswith(("gog://", "egs://")):
++            return ""
+         return extract_exec_target_path(exec_line) or ""
+ 
+     def _has_running_game_process(self) -> bool:
+@@ -3533,12 +3476,7 @@ class MainWindow(
+             self._toggle_steam_game(exec_line, button)
+             return
+ 
+-        if exec_line.startswith("gog://"):
+-            self._handle_gog_game(exec_line, button)
+-            return
+-
+-        if exec_line.startswith("egs://"):
+-            self._handle_egs_game(exec_line, button)
++        if exec_line.startswith(("gog://", "egs://")):
+             return
+ 
+         # Handle PortProton games
+diff --git a/portprotonqt/meson.build b/portprotonqt/meson.build
+--- a/portprotonqt/meson.build
++++ b/portprotonqt/meson.build
+@@ -89,10 +89,2 @@
+-shared_library(
+-  'portprotonqt_keyboard',
+-  keyboard_sources,
+-  dependencies: keyboard_deps,
+-  install: true,
+-  install_dir: pkgdatadir,
+-)
+-
+ install_data(
+   ['compatibility_rules.json',
+diff --git a/portprotonqt/native_games.py b/portprotonqt/native_games.py
+--- a/portprotonqt/native_games.py
++++ b/portprotonqt/native_games.py
+@@ -193,25 +193,13 @@ def build_native_runtime(settings: dict[str, str]) -> tuple[list[str], list[str]
+     command = [str(wrapper), "--share-home", "--remove-game-overlay", "--share-pid", "--", "env"]
+     portable = Path(paths.get("plugins", "")) / "portable"
+     command += [f"PATH={portable / 'bin'}:{os.environ.get('PATH', '')}"]
+-    if settings.get("PW_MANGOHUD") == "1" or settings.get("PW_VKBASALT") == "1":
+-        layers = portable / "share/vulkan/implicit_layer.d"
+-        libraries = ":".join(str(portable / "lib" / arch) for arch in ("lib64", "lib32"))
+-        command += [f"LD_LIBRARY_PATH={libraries}:/overrides/lib/x86_64-linux-gnu:/overrides/lib/i386-linux-gnu",
+-                    f"VK_ADD_LAYER_PATH={layers}", f"VK_ADD_IMPLICIT_LAYER_PATH={layers}"]
+-        environment.remove("PRESSURE_VESSEL_IMPORT_VULKAN_LAYERS=1")
+-        environment.append("PRESSURE_VESSEL_IMPORT_VULKAN_LAYERS=0")
+-        if settings.get("PW_MANGOHUD") == "1":
+-            if not (portable / "lib/lib64/libMangoHud_shim.so").is_file():
+-                raise ValueError("PortProton portable MangoHud is not installed")
+-            preload = ":".join(filter(None, [os.getenv("LD_PRELOAD", ""), "libMangoHud_shim.so"]))
+-            command += ["MANGOHUD=1", f"LD_PRELOAD={preload}"]
+     return command, environment
+ 
+ 
+ def build_native_launch_command(command: str, settings: dict[str, str]) -> str:
+     """Compose Linux launch wrappers and environment for a desktop entry."""
+     prefix = []
+-    environment = []
++    environment = ["MANGOHUD=0", "DISABLE_VKBASALT=1"]
+     for key, variable in (("PW_REDUCE_PULSE_LATENCY", "PULSE_LATENCY_MSEC=60"),
+                           ("PW_USE_GALLIUM_ZINK", "MESA_LOADER_DRIVER_OVERRIDE=zink"),
+                           ("PW_USE_OBS_VKCAPTURE", "OBS_VKCAPTURE=1")):
+@@ -224,7 +212,8 @@ def build_native_launch_command(command: str, settings: dict[str, str]) -> str:
+     if settings.get("PW_USE_INHIBIT_SLEEP") == "1":
+         prefix += ["systemd-inhibit", "--what=idle:sleep", "--why=Native game", "--"]
+     if settings.get("PW_GAMESCOPE") == "1":
+-        prefix += ["gamescope", *shlex.split(settings.get("PW_GAMESCOPE_ARGS_NEW", "")), "--"]
++        args = shlex.split(settings.get("PW_GAMESCOPE_ARGS_NEW", ""))
++        prefix += ["gamescope", *(arg for arg in args if arg != "--mangoapp"), "--"]
+     if settings.get("PW_USE_RUNTIME") == "1":
+         runtime_command, runtime_env = build_native_runtime(settings)
+         prefix += runtime_command
+@@ -238,18 +227,6 @@ def build_native_launch_command(command: str, settings: dict[str, str]) -> str:
+         prefix += ["taskset", "-c", ",".join(str(cpu) for cpu in available[:count])]
+     if settings.get("PW_USE_GAMEMODE") == "1":
+         prefix.append("gamemoderun")
+-    if settings.get("PW_MANGOHUD") == "1":
+-        if settings.get("PW_USE_RUNTIME") != "1":
+-            prefix += ["mangohud", "--dlsym"]
+-        if settings.get("PW_MANGOHUD_USER_CONF") != "1":
+-            config = settings.get("MANGOHUD_CONFIG", "")
+-            if settings.get("FPS_LIMIT"):
+-                config += f",fps_limit={settings['FPS_LIMIT']}"
+-            environment.append(f"MANGOHUD_CONFIG={config.strip(',')}")
+-    if settings.get("PW_VKBASALT") == "1":
+-        environment.append("ENABLE_VKBASALT=1")
+-        if settings.get("VKBASALT_CONFIG_FILE"):
+-            environment.append(f"VKBASALT_CONFIG_FILE={settings['VKBASALT_CONFIG_FILE']}")
+     if environment:
+         prefix = ["env", *environment, *prefix]
+     suffix = quote_native_arguments(shlex.split(settings.get("LAUNCH_PARAMETERS", "")))
+@@ -291,7 +268,6 @@ def save_native_settings(desktop_path: str, changes: dict[str, str]) -> None:
+         raise ValueError("Working directory must be an existing absolute path")
+     database = get_native_ppdb_path(desktop_path, settings)
+     database.parent.mkdir(parents=True, exist_ok=True)
+-    write_native_vkbasalt_config(desktop_path, settings)
+     temporary: Path | None = None
+     try:
+         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=database.parent, delete=False) as output:
+@@ -363,6 +339,10 @@ def read_native_game(path: Path) -> tuple | None:
+         parts = shlex.split(command.replace("\\\\", "\\"))
+         if not name or not parts:
+             return None
++        # DroidDeck recreates the bundled AppImage entry without its MIME handlers.
++        if (name.strip().casefold() == "portprotonqt" and entry.get("X-DroidDeck-AppImage")
++                and Path(parts[0]).name == "droiddeck-appimage-run"):
++            return None
+         if any(part.lower().endswith(WINDOWS_LAUNCH_EXTENSIONS)
+                or part.lower().startswith(("steam://", "gog://", "egs://")) for part in parts):
+             return None
+diff --git a/portprotonqt/scripts_utils/json_tools.py b/portprotonqt/scripts_utils/json_tools.py
+--- a/portprotonqt/scripts_utils/json_tools.py
++++ b/portprotonqt/scripts_utils/json_tools.py
+@@ -25,6 +25,19 @@ def _wine_url(metadata: dict[str, Any], version: str) -> str:
+     return ""
+ 
+ 
++def _droiddeck_proton_version(release: Any) -> str:
++    if not isinstance(release, dict):
++        return ""
++    tag = release.get("tag_name")
++    assets = release.get("assets")
++    if not isinstance(tag, str) or not isinstance(assets, list):
++        return ""
++    version = f"{tag}-aarch64"
++    if any(isinstance(asset, dict) and asset.get("name") == f"{version}.tar.gz" for asset in assets):
++        return version
++    return ""
++
++
+ def _epic_manifest_fields(manifest: dict[str, Any]) -> tuple[str, str, str]:
+     install_location = str(manifest.get("InstallLocation", ""))
+     launch_executable = str(manifest.get("LaunchExecutable", ""))
+@@ -39,6 +52,8 @@ def parse_args() -> argparse.Namespace:
+     wine_parser = subparsers.add_parser("wine-url")
+     wine_parser.add_argument("version")
+ 
++    subparsers.add_parser("droiddeck-proton-version")
++
+     epic_parser = subparsers.add_parser("epic-manifest")
+     epic_parser.add_argument("manifest_path")
+ 
+@@ -52,6 +67,10 @@ def main() -> int:
+             metadata = orjson.loads(sys.stdin.buffer.read())
+             sys.stdout.write(_wine_url(metadata, args.version))
+             return 0
++        if args.command == "droiddeck-proton-version":
++            release = orjson.loads(sys.stdin.buffer.read())
++            sys.stdout.write(_droiddeck_proton_version(release))
++            return 0
+         if args.command == "epic-manifest":
+             fields = _epic_manifest_fields(_load_json_file(args.manifest_path))
+             sys.stdout.write("\t".join(fields))
+diff --git a/portprotonqt/tabs/control_hints.py b/portprotonqt/tabs/control_hints.py
+--- a/portprotonqt/tabs/control_hints.py
++++ b/portprotonqt/tabs/control_hints.py
+@@ -121,7 +121,7 @@ class MainWindowControlHintsMixin:
+     theme: Any
+     theme_manager: Any
+     input_manager: Any
+-    system_keyboard: "SystemKeyboard"
++    system_keyboard: "SystemKeyboard | None"
+     stackedWidget: QStackedWidget
+     leftNavButton: QLabel
+     rightNavButton: QLabel
+@@ -237,7 +237,6 @@ class MainWindowControlHintsMixin:
+             ("menu", _("Fullscreen")),
+             ("search", _("Search")),
+             ("guide_select", _("Refresh Grid")),
+-            ("mouse_emulation", _("Mouse Emulation")),
+             ("system_keyboard", _("System Keyboard")),
+             ("prev_section", _("Prev Tab")),
+             ("next_section", _("Next Tab")),
+@@ -419,6 +418,8 @@ class MainWindowControlHintsMixin:
+             hintsLayout.addWidget(container)
+ 
+         for action, text in gamepad_actions:
++            if action == "system_keyboard":
++                continue
+             if action in COMBINATION_HINT_ACTIONS:
+                 makeCombinationHint(text, action)
+             else:
+@@ -433,7 +434,8 @@ class MainWindowControlHintsMixin:
+         if action is None:
+             return
+         if action == "system_keyboard":
+-            self.system_keyboard.toggle()
++            if self.system_keyboard is not None:
++                self.system_keyboard.toggle()
+             return
+         if action == "menu":
+             self._triggerControlHintFullscreen()
+@@ -444,7 +446,8 @@ class MainWindowControlHintsMixin:
+                 refresh_games()
+             return
+         if action == "mouse_emulation":
+-            self.input_manager.emulation_triggered = not self.input_manager.emulation_triggered
++            if self.input_manager.mouse_emulation_enabled:
++                self.input_manager.emulation_triggered = not self.input_manager.emulation_triggered
+             return
+         if action in ("prev_section", "next_section"):
+             switch_section = getattr(self, "switchSystemSectionRelative", None)
+diff --git a/portprotonqt/tabs/library_tab.py b/portprotonqt/tabs/library_tab.py
+--- a/portprotonqt/tabs/library_tab.py
++++ b/portprotonqt/tabs/library_tab.py
+@@ -1,11 +1,10 @@
+ import os
+-import re
+ import shutil
+ from pathlib import Path
+ from collections.abc import Callable
+ from typing import TYPE_CHECKING, Any, cast
+ 
+-from PySide6.QtCore import QAbstractAnimation, QPoint, QStandardPaths, Qt, QTimer, Slot
++from PySide6.QtCore import QAbstractAnimation, QPoint, Qt, QTimer, Slot
+ from PySide6.QtGui import QIcon
+ from PySide6.QtWidgets import (
+     QCheckBox,
+@@ -42,10 +41,10 @@ from portprotonqt.dialogs.proton_manager import (
+ from portprotonqt.image_utils import COVER_IMAGE_EXTENSIONS
+ from portprotonqt.localization import _, get_metadata_language, read_metadata_translations
+ from portprotonqt.logger import get_logger
+-from portprotonqt.native_games import NATIVE_URI_PREFIX, save_native_settings, is_native_executable, read_native_game
++from portprotonqt.native_games import is_native_executable
+ from portprotonqt.scripts_utils.shortcut_tools import find_ext_ppdb
+ from portprotonqt.scripts_utils.prefix_backup import BACKUP_EXTENSION
+-from portprotonqt.steam_api import get_cached_steam_game_info, is_game_in_steam
++from portprotonqt.steam_api import get_cached_steam_game_info
+ from portprotonqt.tabs.theme_store_workers import THEME_ARCHIVE_EXTENSIONS, ThemeArchiveInstallWorker
+ from portprotonqt.time_utils import format_playtime
+ 
+@@ -367,12 +366,10 @@ class MainWindowLibraryTabMixin(_MainWindowTypingBase):
+ 
+         display_filter = game_config.get_display_filter()
+         only_installed = game_config.get_only_installed()
+-        self.filter_keys = ["all", "steam", "gog", "egs", "portproton", "native", "favorites"]
++        self.filter_keys = ["all", "steam", "portproton", "native", "favorites"]
+         self.filter_labels = [
+             _("All"),
+             "Steam",
+-            "GOG",
+-            "Epic Games",
+             "PortProton",
+             _("Native"),
+             _("Favorites"),
+@@ -550,26 +547,6 @@ class MainWindowLibraryTabMixin(_MainWindowTypingBase):
+                 if hasattr(self.game_library_manager, 'gamesListLayout'):
+                     self.game_library_manager.gamesListLayout.update()
+ 
+-        display_filter = game_config.get_library_filters(getattr(self, "_show_hidden_cards", False))[0]
+-        source_loader = getattr(
+-            self, f"_load_{display_filter}_games_async", None
+-        )
+-        source_refresh = getattr(
+-            self, f"_refresh_{display_filter}_library", None
+-        )
+-        if callable(source_refresh):
+-            source_refresh()
+-
+-        if not callable(source_loader):
+-            if (
+-                display_filter in ("all", "favorites") or "gog" in display_filter.split(",")
+-            ) and self.gog_api.auth_path.is_file():
+-                self._refresh_gog_library()
+-            if (
+-                display_filter in ("all", "favorites") or "egs" in display_filter.split(",")
+-            ) and self.egs_api.user_path.is_file():
+-                self._refresh_egs_library()
+-
+         # Reload games using the existing loadGames functionality
+         # Use a small delay to allow UI to update before starting the refresh
+         QTimer.singleShot(50, lambda: self.loadGames(force_load=True))
+@@ -684,7 +661,7 @@ class MainWindowLibraryTabMixin(_MainWindowTypingBase):
+                 path = url.toLocalFile().lower()
+                 if path.endswith(
+                     LAUNCH_FILE_EXTENSIONS + PP_FILE_EXTENSIONS + THEME_ARCHIVE_EXTENSIONS
+-                ) or (os.path.isfile(url.toLocalFile()) and is_native_executable(url.toLocalFile())):
++                ):
+                     event.acceptProposedAction()
+                     return
+         event.ignore()
+@@ -708,7 +685,7 @@ class MainWindowLibraryTabMixin(_MainWindowTypingBase):
+                 self.open_local_autoinstall_card(path)
+                 event.acceptProposedAction()
+                 break
+-            if path_lower.endswith(LAUNCH_FILE_EXTENSIONS) or (os.path.isfile(path) and is_native_executable(path)):
++            if path_lower.endswith(LAUNCH_FILE_EXTENSIONS):
+                 self.openAddGameDialog(path)
+                 event.acceptProposedAction()
+                 break
+@@ -787,11 +764,7 @@ class MainWindowLibraryTabMixin(_MainWindowTypingBase):
+             name = dialog.nameEdit.text().strip()
+             exe_path = dialog.exeEdit.text().strip()
+             user_cover = dialog.coverEdit.text().strip()
+-            native = is_native_executable(exe_path)
+-            if native:
+-                user_cover = dialog.last_cover_path or user_cover
+-
+-            if not name or not exe_path:
++            if not name or not exe_path.lower().endswith(LAUNCH_FILE_EXTENSIONS):
+                 return
+ 
+             if ui_config.get_auto_download_ppdb() and exe_path.lower().endswith(".exe"):
+@@ -824,30 +797,12 @@ class MainWindowLibraryTabMixin(_MainWindowTypingBase):
+                 entry = parse_desktop_entry(desktop_path)
+                 if not entry:
+                     return
+-                if not native:
+-                    self._known_portproton_desktops.add(desktop_path)
+-                elif cover_path:
+-                    desktop_entry = re.sub(r"^Icon=.*$", lambda _match: f"Icon={cover_path}", desktop_entry, flags=re.MULTILINE)
+-                    self._write_desktop_file(desktop_entry, desktop_path)
+-                if native:
+-                    try:
+-                        save_native_settings(desktop_path, {})
+-                    except Exception as error:
+-                        logger.warning("Cannot create native PPDB: %s", error)
+-                        QMessageBox.warning(self, _("Error"), str(error))
+-                        return
+-                    for source in ("all", "native", "favorites"):
+-                        getattr(self, "_loaded_library_cache", {}).pop(source, None)
++                self._known_portproton_desktops.add(desktop_path)
+                 description = entry.get("Comment", "")
+-                exec_line = NATIVE_URI_PREFIX + desktop_path if native else entry.get("Exec", exe_path)
+-                cover_for_shortcut = dialog.last_cover_path if dialog.last_cover_path else user_cover
+-                self._sync_game_shortcuts_from_dialog(dialog, name, exec_line, cover_for_shortcut)
++                exec_line = entry.get("Exec", exe_path)
+ 
+                 # User cover fallback
+                 user_cover_path = cover_path  # Already set if user provided
+-                native_game = read_native_game(Path(desktop_path)) if native else None
+-                if native_game:
+-                    user_cover_path = native_game[2] or user_cover_path
+ 
+                 # Statistics (playtime, last launch - defaults for new)
+                 playtime_seconds = 0
+@@ -896,15 +851,13 @@ class MainWindowLibraryTabMixin(_MainWindowTypingBase):
+                         steam_info.get("anticheat_status", ""),
+                         last_played_timestamp,
+                         playtime_seconds,
+-                        "native" if native else "portproton",
++                        "portproton",
+                         steam_info.get("anticheat_slug", ""),
+                         steam_info.get("ppdb_id", ""),
+                         steam_info.get("ppdb_rating", ""),
+                     )
+ 
+                     # Incremental add
+-                    if native and game_config.get_display_filter() not in ("all", "native"):
+-                        return
+                     self.game_library_manager.add_game_incremental(game_data)
+ 
+                     # Trigger visible images load
+@@ -926,7 +879,7 @@ class MainWindowLibraryTabMixin(_MainWindowTypingBase):
+                         cached_steam_info.get("anticheat_status", ""),
+                         last_played_timestamp,
+                         playtime_seconds,
+-                        "native" if native else "portproton",
++                        "portproton",
+                         cached_steam_info.get("anticheat_slug", ""),
+                         cached_steam_info.get("ppdb_id", ""),
+                         cached_steam_info.get("ppdb_rating", ""),
+@@ -935,49 +888,3 @@ class MainWindowLibraryTabMixin(_MainWindowTypingBase):
+                     QTimer.singleShot(200, self.game_library_manager.load_visible_images)
+                 else:
+                     get_steam_game_info_async(final_name, exec_line, on_steam_info)
+-
+-    def _sync_game_shortcuts_from_dialog(self, dialog, game_name, exec_line, cover_path):
+-        """Apply shortcut options selected in add/edit game dialog."""
+-        if exec_line.startswith(NATIVE_URI_PREFIX):
+-            source = Path(exec_line.removeprefix(NATIVE_URI_PREFIX))
+-            data_home = os.getenv("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
+-            for directory, checkbox in (
+-                (os.path.join(data_home, "applications"), dialog.add_to_menu_checkbox),
+-                (QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation), dialog.add_to_desktop_checkbox),
+-            ):
+-                if directory and checkbox.isChecked():
+-                    try:
+-                        os.makedirs(directory, exist_ok=True)
+-                        shutil.copyfile(source, Path(directory) / source.name)
+-                        os.chmod(Path(directory) / source.name, 0o755)
+-                    except OSError as error:
+-                        logger.warning("Failed to copy native shortcut to %s: %s", directory, error)
+-                        QMessageBox.warning(self, _("Error"), str(error))
+-            if dialog.add_to_steam_checkbox.isChecked():
+-                if not is_game_in_steam(game_name):
+-                    self.context_menu_manager.add_to_steam(game_name, exec_line, cover_path)
+-            elif is_game_in_steam(game_name):
+-                self.context_menu_manager.remove_from_steam(game_name, exec_line, "native")
+-            return
+-        applications_dir = os.path.join(os.path.expanduser("~"), ".local", "share", "applications")
+-        menu_path = os.path.join(applications_dir, f"{game_name}.desktop")
+-        if dialog.add_to_menu_checkbox.isChecked():
+-            if not os.path.exists(menu_path):
+-                self.context_menu_manager.add_to_menu(game_name, exec_line)
+-        elif os.path.exists(menu_path):
+-            self.context_menu_manager.remove_from_menu(game_name)
+-
+-        desktop_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
+-        desktop_path = os.path.join(desktop_dir, f"{game_name}.desktop")
+-        if dialog.add_to_desktop_checkbox.isChecked():
+-            if not os.path.exists(desktop_path):
+-                self.context_menu_manager.add_to_desktop(game_name, exec_line)
+-        elif os.path.exists(desktop_path):
+-            self.context_menu_manager.remove_from_desktop(game_name)
+-
+-        is_in_steam = is_game_in_steam(game_name)
+-        if dialog.add_to_steam_checkbox.isChecked():
+-            if not is_in_steam:
+-                self.context_menu_manager.add_to_steam(game_name, exec_line, cover_path)
+-        elif is_in_steam:
+-            self.context_menu_manager.remove_from_steam(game_name, exec_line, "portproton")
+diff --git a/portprotonqt/tabs/settings_tab.py b/portprotonqt/tabs/settings_tab.py
+--- a/portprotonqt/tabs/settings_tab.py
++++ b/portprotonqt/tabs/settings_tab.py
+@@ -26,15 +26,8 @@ from PySide6.QtWidgets import (
+     QWidget,
+ )
+ 
+-from portprotonqt.appimage_integration import AppImageIntegrationWorker
+-from portprotonqt.cli import (
+-    add_steam_compat_tool,
+-    is_steam_compat_tool_installed,
+-    remove_steam_compat_tool,
+-    reset_settings,
+-)
++from portprotonqt.cli import reset_settings
+ from portprotonqt.config import (
+-    apply_xdg_autostart,
+     cache_config,
+     display_config,
+     game_config,
+@@ -51,11 +44,6 @@ from portprotonqt.localization import _, retranslate
+ from portprotonqt.logger import get_logger
+ from portprotonqt.portproton_api import get_user_conf_setting, set_user_conf_setting
+ from portprotonqt.qt_utils import get_system_dpi_for_wine
+-from portprotonqt.steam_api import (
+-    get_steam_compatibilitytools_dir,
+-    get_steam_home,
+-    get_steam_users,
+-)
+ from portprotonqt.time_utils import format_playtime
+ 
+ logger = get_logger(__name__)
+@@ -185,65 +173,6 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+         genForm.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
+         scrollLayout.addWidget(genFrame)
+ 
+-        gogFrame, gogForm = create_section(_("Accounts"), self.theme)
+-        gogForm.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
+-        scrollLayout.addWidget(gogFrame)
+-        self.steamAccountCombo = CustomComboBox(theme=self.theme)
+-        self.steamAccountCombo.setStyleSheet(
+-            self.theme.COMBOBOX_STYLE + self.theme.SCROLL_STYLE
+-        )
+-        self.steamAccountCombo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+-        self.steamAccountCombo.addItem(_("Auto"), "auto")
+-        self.steamAccountCombo.addItem(_("All"), "all")
+-        steam_home = get_steam_home()
+-        steam_users = get_steam_users(steam_home) if steam_home else {}
+-        for user_id, user_info in steam_users.items():
+-            account_name = user_info.get("AccountName", user_id)
+-            persona_name = user_info.get("PersonaName", account_name)
+-            self.steamAccountCombo.addItem(
+-                f"{persona_name} ({account_name})", user_id
+-            )
+-        selected_account = game_config.get_steam_account_id()
+-        selected_index = self.steamAccountCombo.findData(selected_account)
+-        self.steamAccountCombo.setCurrentIndex(max(selected_index, 0))
+-        self.steamAccountTitle = QLabel(_("Account") + " Steam:")
+-        self.steamAccountTitle.setStyleSheet(self.theme.SETTINGS_TITLE_STYLE)
+-        gogForm.addRow(self.steamAccountTitle, self.steamAccountCombo)
+-        self.gogAccountStatus = QLabel()
+-        self.gogAccountStatus.setStyleSheet(self.theme.SETTINGS_TITLE_STYLE)
+-        self.gogAccountStatus.setSizePolicy(
+-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+-        )
+-        self.gogLoginButton = AutoSizeButton(_("Open login page"))
+-        self.gogLoginButton.setProperty("theme_style_name", "ACTION_BUTTON_STYLE")
+-        self.gogLoginButton.setStyleSheet(self.theme.ACTION_BUTTON_STYLE)
+-        self.gogLoginButton.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+-        self.gogLoginButton.clicked.connect(self._handle_gog_account_action)
+-        gog_buttons = QHBoxLayout()
+-        gog_buttons.addWidget(self.gogAccountStatus)
+-        gog_buttons.addWidget(self.gogLoginButton)
+-        self.gogAccountTitle = QLabel(_("Account") + " GOG:")
+-        self.gogAccountTitle.setStyleSheet(self.theme.SETTINGS_TITLE_STYLE)
+-        gogForm.addRow(self.gogAccountTitle, gog_buttons)
+-        self._update_gog_account_state()
+-        self.egsAccountStatus = QLabel()
+-        self.egsAccountStatus.setStyleSheet(self.theme.SETTINGS_TITLE_STYLE)
+-        self.egsAccountStatus.setSizePolicy(
+-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+-        )
+-        self.egsLoginButton = AutoSizeButton(_("Open login page"))
+-        self.egsLoginButton.setProperty("theme_style_name", "ACTION_BUTTON_STYLE")
+-        self.egsLoginButton.setStyleSheet(self.theme.ACTION_BUTTON_STYLE)
+-        self.egsLoginButton.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+-        self.egsLoginButton.clicked.connect(self._handle_egs_account_action)
+-        egs_buttons = QHBoxLayout()
+-        egs_buttons.addWidget(self.egsAccountStatus)
+-        egs_buttons.addWidget(self.egsLoginButton)
+-        self.egsAccountTitle = QLabel(_("Account") + " Epic Games:")
+-        self.egsAccountTitle.setStyleSheet(self.theme.SETTINGS_TITLE_STYLE)
+-        gogForm.addRow(self.egsAccountTitle, egs_buttons)
+-        self._update_egs_account_state()
+-
+         self.timeDetailCombo = CustomComboBox(theme=self.theme)
+         self.timeDetailCombo.view().window().setWindowFlags(
+             Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
+@@ -274,34 +203,6 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+         uiForm.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
+         scrollLayout.addWidget(uiFrame)
+ 
+-        self.tray_menu_mode_keys = ["compact", "detailed"]
+-        self.tray_menu_mode_labels = [_("Compact"), _("Detailed")]
+-        self.trayMenuModeCombo = CustomComboBox(theme=self.theme)
+-        self.trayMenuModeCombo.view().window().setWindowFlags(
+-            Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
+-        )
+-        self.trayMenuModeCombo.view().window().setAttribute(
+-            Qt.WidgetAttribute.WA_TranslucentBackground
+-        )
+-        self.trayMenuModeCombo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+-        self.trayMenuModeCombo.addItems(self.tray_menu_mode_labels)
+-        self.trayMenuModeCombo.setStyleSheet(self.theme.COMBOBOX_STYLE + self.theme.SCROLL_STYLE)
+-        self.trayMenuModeCombo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+-        self.trayMenuModeTitle = QLabel(_("Tray Menu Type:"))
+-        self.trayMenuModeTitle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+-        self.trayMenuModeTitle.setStyleSheet(self.theme.SETTINGS_TITLE_STYLE)
+-        self.trayMenuModeTitle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+-        current = display_config.get_tray_menu_mode()
+-        try:
+-            idx = self.tray_menu_mode_keys.index(current)
+-        except ValueError:
+-            idx = 0
+-        self.trayMenuModeCombo.setCurrentIndex(idx)
+-        uiForm.addRow(self.trayMenuModeTitle, self.trayMenuModeCombo)
+-        self.setTabOrder(self.timeDetailCombo, self.steamAccountCombo)
+-        self.setTabOrder(self.steamAccountCombo, self.gogLoginButton)
+-        self.setTabOrder(self.gogLoginButton, self.egsLoginButton)
+-        self.setTabOrder(self.egsLoginButton, self.trayMenuModeCombo)
+ 
+         self.gamepad_type_keys = ["auto", "xbox", "playstation", "steam"]
+         self.gamepad_type_labels = [_("Auto"), "Xbox", "PlayStation", "Steam"]
+@@ -327,22 +228,7 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+             idx = 0
+         self.gamepadTypeCombo.setCurrentIndex(idx)
+         uiForm.addRow(self.gamepadTypeTitle, self.gamepadTypeCombo)
+-
+-        self.fullscreenCheckBox = QCheckBox()
+-        self.fullscreenCheckBox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+-        self.fullscreenCheckBox.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+-        self.fullscreenTitle = QLabel(_("Launch Application in Fullscreen"))
+-        self.fullscreenTitle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+-        self.fullscreenTitle.setStyleSheet(self.theme.SETTINGS_TITLE_CHECKBOX_STYLE)
+-        self.fullscreenTitle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+-        current_fullscreen = display_config.get_fullscreen()
+-        self.fullscreenCheckBox.setChecked(current_fullscreen)
+-        fullscreen_layout = QHBoxLayout()
+-        fullscreen_layout.setContentsMargins(0, 0, 0, 0)
+-        fullscreen_layout.addWidget(self.fullscreenCheckBox)
+-        fullscreen_layout.addWidget(self.fullscreenTitle)
+-        fullscreen_layout.addStretch()
+-        uiForm.addRow(fullscreen_layout)
++        self.setTabOrder(self.timeDetailCombo, self.gamepadTypeCombo)
+ 
+         self.hideCursorCheckBox = QCheckBox()
+         self.hideCursorCheckBox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+@@ -359,22 +245,6 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+         hide_cursor_layout.addStretch()
+         uiForm.addRow(hide_cursor_layout)
+ 
+-        self.autoFullscreenGamepadCheckBox = QCheckBox()
+-        self.autoFullscreenGamepadCheckBox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+-        self.autoFullscreenGamepadCheckBox.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+-        self.autoFullscreenGamepadTitle = QLabel(_("Auto Fullscreen on Gamepad connected"))
+-        self.autoFullscreenGamepadTitle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+-        self.autoFullscreenGamepadTitle.setStyleSheet(self.theme.SETTINGS_TITLE_CHECKBOX_STYLE)
+-        self.autoFullscreenGamepadTitle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+-        current_auto_fullscreen = display_config.get_auto_fullscreen_gamepad()
+-        self.autoFullscreenGamepadCheckBox.setChecked(current_auto_fullscreen)
+-        auto_fullscreen_layout = QHBoxLayout()
+-        auto_fullscreen_layout.setContentsMargins(0, 0, 0, 0)
+-        auto_fullscreen_layout.addWidget(self.autoFullscreenGamepadCheckBox)
+-        auto_fullscreen_layout.addWidget(self.autoFullscreenGamepadTitle)
+-        auto_fullscreen_layout.addStretch()
+-        uiForm.addRow(auto_fullscreen_layout)
+-
+         self.disableBootAnimationCheckBox = QCheckBox()
+         self.disableBootAnimationCheckBox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+         self.disableBootAnimationCheckBox.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+@@ -390,53 +260,6 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+         boot_animation_layout.addStretch()
+         uiForm.addRow(boot_animation_layout)
+ 
+-        self.minimizeToTrayCheckBox = QCheckBox()
+-        self.minimizeToTrayCheckBox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+-        self.minimizeToTrayCheckBox.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+-        self.minimizeToTrayTitle = QLabel(_("Minimize to tray on close"))
+-        self.minimizeToTrayTitle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+-        self.minimizeToTrayTitle.setStyleSheet(self.theme.SETTINGS_TITLE_CHECKBOX_STYLE)
+-        self.minimizeToTrayTitle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+-        current_minimize_to_tray = display_config.get_minimize_to_tray()
+-        self.minimizeToTrayCheckBox.setChecked(current_minimize_to_tray)
+-        self.minimizeToTrayCheckBox.toggled.connect(lambda checked: display_config.set_minimize_to_tray(checked))
+-        minimize_layout = QHBoxLayout()
+-        minimize_layout.setContentsMargins(0, 0, 0, 0)
+-        minimize_layout.addWidget(self.minimizeToTrayCheckBox)
+-        minimize_layout.addWidget(self.minimizeToTrayTitle)
+-        minimize_layout.addStretch()
+-        uiForm.addRow(minimize_layout)
+-
+-        self.autostartCheckBox = QCheckBox()
+-        self.autostartCheckBox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+-        self.autostartCheckBox.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+-        self.autostartTitle = QLabel(_("Run at system startup"))
+-        self.autostartTitle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+-        self.autostartTitle.setStyleSheet(self.theme.SETTINGS_TITLE_CHECKBOX_STYLE)
+-        self.autostartTitle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+-        self.autostartCheckBox.setChecked(display_config.get_autostart_enabled())
+-        autostart_layout = QHBoxLayout()
+-        autostart_layout.setContentsMargins(0, 0, 0, 0)
+-        autostart_layout.addWidget(self.autostartCheckBox)
+-        autostart_layout.addWidget(self.autostartTitle)
+-        autostart_layout.addStretch()
+-        uiForm.addRow(autostart_layout)
+-
+-        self.startMinimizedCheckBox = QCheckBox()
+-        self.startMinimizedCheckBox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+-        self.startMinimizedCheckBox.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+-        self.startMinimizedTitle = QLabel(_("Start in tray"))
+-        self.startMinimizedTitle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+-        self.startMinimizedTitle.setStyleSheet(self.theme.SETTINGS_TITLE_CHECKBOX_STYLE)
+-        self.startMinimizedTitle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+-        self.startMinimizedCheckBox.setChecked(display_config.get_start_minimized())
+-        start_minimized_layout = QHBoxLayout()
+-        start_minimized_layout.setContentsMargins(0, 0, 0, 0)
+-        start_minimized_layout.addWidget(self.startMinimizedCheckBox)
+-        start_minimized_layout.addWidget(self.startMinimizedTitle)
+-        start_minimized_layout.addStretch()
+-        uiForm.addRow(start_minimized_layout)
+-
+         self.hideAutoInstallTabCheckBox = QCheckBox()
+         self.hideAutoInstallTabCheckBox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+         self.hideAutoInstallTabCheckBox.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+@@ -595,52 +418,6 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+             disable_runtime_download_layout.addStretch()
+ 
+         download_wine_to_steam_layout = None
+-        self.steamCompatCheckBox = QCheckBox()
+-        self.steamCompatCheckBox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+-        self.steamCompatCheckBox.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+-        self.steamCompatTitle = QLabel(_("Add to Steam compatibility tools"))
+-        self.steamCompatTitle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+-        self.steamCompatTitle.setStyleSheet(self.theme.SETTINGS_TITLE_CHECKBOX_STYLE)
+-        self.steamCompatTitle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+-        current_steam_compat = is_steam_compat_tool_installed()
+-        self.steamCompatCheckBox.setChecked(current_steam_compat)
+-        steam_compat_layout = QHBoxLayout()
+-        steam_compat_layout.setContentsMargins(0, 0, 0, 0)
+-        steam_compat_layout.addWidget(self.steamCompatCheckBox)
+-        steam_compat_layout.addWidget(self.steamCompatTitle)
+-        steam_compat_layout.addStretch()
+-        uiForm.addRow(steam_compat_layout)
+-
+-        self.disableSteamProtonScanningCheckBox = QCheckBox()
+-        self.disableSteamProtonScanningCheckBox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+-        self.disableSteamProtonScanningCheckBox.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+-        self.disableSteamProtonScanningTitle = QLabel(_("Disable Steam Proton scanning"))
+-        self.disableSteamProtonScanningTitle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+-        self.disableSteamProtonScanningTitle.setStyleSheet(self.theme.SETTINGS_TITLE_CHECKBOX_STYLE)
+-        self.disableSteamProtonScanningTitle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+-        self.disableSteamProtonScanningCheckBox.setChecked(ui_config.get_disable_steam_proton_scanning())
+-        disable_steam_proton_scanning_layout = QHBoxLayout()
+-        disable_steam_proton_scanning_layout.setContentsMargins(0, 0, 0, 0)
+-        disable_steam_proton_scanning_layout.addWidget(self.disableSteamProtonScanningCheckBox)
+-        disable_steam_proton_scanning_layout.addWidget(self.disableSteamProtonScanningTitle)
+-        disable_steam_proton_scanning_layout.addStretch()
+-        uiForm.addRow(disable_steam_proton_scanning_layout)
+-
+-        if get_steam_compatibilitytools_dir() is not None:
+-            self.downloadWineToSteamCheckBox = QCheckBox()
+-            self.downloadWineToSteamCheckBox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+-            self.downloadWineToSteamCheckBox.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+-            self.downloadWineToSteamTitle = QLabel(_("Download WINE/Proton to Steam"))
+-            self.downloadWineToSteamTitle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+-            self.downloadWineToSteamTitle.setStyleSheet(self.theme.SETTINGS_TITLE_CHECKBOX_STYLE)
+-            self.downloadWineToSteamTitle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+-            self.downloadWineToSteamCheckBox.setChecked(ui_config.get_download_wine_to_steam())
+-            download_wine_to_steam_layout = QHBoxLayout()
+-            download_wine_to_steam_layout.setContentsMargins(0, 0, 0, 0)
+-            download_wine_to_steam_layout.addWidget(self.downloadWineToSteamCheckBox)
+-            download_wine_to_steam_layout.addWidget(self.downloadWineToSteamTitle)
+-            download_wine_to_steam_layout.addStretch()
+-
+         self.economyModeCheckBox = QCheckBox()
+         self.economyModeCheckBox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+         self.economyModeCheckBox.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+@@ -701,29 +478,6 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+         auto_download_ppdb_layout.addWidget(self.autoDownloadPPDBTitle)
+         auto_download_ppdb_layout.addStretch()
+ 
+-        auto_appimage_updates_layout = None
+-        if os.getenv("APPIMAGE"):
+-            self.autoAppImageUpdatesCheckBox = QCheckBox()
+-            self.autoAppImageUpdatesCheckBox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+-            self.autoAppImageUpdatesCheckBox.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+-            self.autoAppImageUpdatesTitle = QLabel(_("Auto update AppImage"))
+-            self.autoAppImageUpdatesTitle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+-            self.autoAppImageUpdatesTitle.setStyleSheet(self.theme.SETTINGS_TITLE_CHECKBOX_STYLE)
+-            self.autoAppImageUpdatesTitle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+-            self.autoAppImageUpdatesCheckBox.setChecked(ui_config.get_auto_appimage_updates())
+-            auto_appimage_updates_layout = QHBoxLayout()
+-            auto_appimage_updates_layout.setContentsMargins(0, 0, 0, 0)
+-            auto_appimage_updates_layout.addWidget(self.autoAppImageUpdatesCheckBox)
+-            auto_appimage_updates_layout.addWidget(self.autoAppImageUpdatesTitle)
+-            auto_appimage_updates_layout.addStretch()
+-            self.integrateAppImageButton = AutoSizeButton(
+-                _("Integrate AppImage"), icon=self.theme_manager.get_icon("desktop", as_path=True)
+-            )
+-            self.integrateAppImageButton.setProperty("theme_style_name", "ACTION_BUTTON_STYLE")
+-            self.integrateAppImageButton.setStyleSheet(self.theme.ACTION_BUTTON_STYLE)
+-            self.integrateAppImageButton.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+-            self.integrateAppImageButton.clicked.connect(self.integrateAppImage)
+-
+         self.forceSystemDpiCheckBox = QCheckBox()
+         self.forceSystemDpiCheckBox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+         self.forceSystemDpiCheckBox.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+@@ -753,8 +507,6 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+ 
+         downloadForm.addRow(economy_mode_layout)
+         downloadForm.addRow(auto_download_ppdb_layout)
+-        if auto_appimage_updates_layout is not None:
+-            downloadForm.addRow(auto_appimage_updates_layout)
+ 
+         self.enableThemeStoreCheckBox = QCheckBox()
+         self.enableThemeStoreCheckBox.setStyleSheet(self.theme.CHECKBOX_STYLE)
+@@ -884,9 +636,6 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+         self.migrateShortcutsButton.clicked.connect(self.migrateLegacyShortcuts)
+         maintenanceButtonsLayout.addWidget(self.migrateShortcutsButton)
+ 
+-        if os.getenv("APPIMAGE"):
+-            maintenanceButtonsLayout.addWidget(self.integrateAppImageButton)
+-
+         self.clearCacheButton = AutoSizeButton(_("Clear Cache"), icon=self.theme_manager.get_icon("update", as_path=True))
+         self.clearCacheButton.setProperty("theme_style_name", "ACTION_BUTTON_STYLE")
+         self.clearCacheButton.setStyleSheet(self.theme.ACTION_BUTTON_STYLE)
+@@ -984,38 +733,6 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+         reply = msg_box.exec()
+         if reply == QMessageBox.StandardButton.Yes:
+             cache_config.clear_cache()
+-            self.gog_api.clear_library_cache()
+-            self.egs_api.clear_library_cache()
+-
+-    def integrateAppImage(self) -> None:
+-        """Install the running AppImage in the user application menu."""
+-        self.integrateAppImageButton.setEnabled(False)
+-        self.appImageIntegrationWorker = AppImageIntegrationWorker(self)
+-        self.appImageIntegrationWorker.completed.connect(
+-            self._onAppImageIntegrationCompleted
+-        )
+-        self.appImageIntegrationWorker.finished.connect(
+-            self.appImageIntegrationWorker.deleteLater
+-        )
+-        self.appImageIntegrationWorker.finished.connect(
+-            lambda: setattr(self, "appImageIntegrationWorker", None)
+-        )
+-        self.appImageIntegrationWorker.start()
+-
+-    def _onAppImageIntegrationCompleted(self, success: bool, message: str) -> None:
+-        self.integrateAppImageButton.setEnabled(True)
+-        if success:
+-            QMessageBox.information(
+-                self,
+-                _("Success"),
+-                _("AppImage integrated at: {path}").format(path=message),
+-            )
+-            return
+-        QMessageBox.warning(
+-            self,
+-            _("Error"),
+-            _("Failed to integrate AppImage: {error}").format(error=message),
+-        )
+ 
+     def applySettingsDelayed(self):
+         ui_config.get_time_detail_level()
+@@ -1079,9 +796,6 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+     def savePortProtonSettings(self):
+         previous_economy_mode = ui_config.get_economy_mode()
+         previous_force_english = ui_config.get_force_english()
+-        game_config.set_steam_account_id(
+-            str(self.steamAccountCombo.currentData())
+-        )
+         time_idx = self.timeDetailCombo.currentIndex()
+         time_key = self.time_keys[time_idx]
+         ui_config.set_time_detail_level(time_key)
+@@ -1106,13 +820,9 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+         proxy_password = self.proxyPasswordEdit.text().strip()
+         proxy_config.set_proxy(proxy_url, proxy_user, proxy_password)
+ 
+-        fullscreen = self.fullscreenCheckBox.isChecked()
+-        display_config.set_fullscreen(fullscreen)
+         display_config.set_hide_cursor(self.hideCursorCheckBox.isChecked())
+         self._update_cursor_visibility()
+ 
+-        auto_fullscreen_gamepad = self.autoFullscreenGamepadCheckBox.isChecked()
+-        display_config.set_auto_fullscreen_gamepad(auto_fullscreen_gamepad)
+         display_config.set_boot_animation_enabled(not self.disableBootAnimationCheckBox.isChecked())
+ 
+         hide_control_hints = self.hideControlHintsCheckBox.isChecked()
+@@ -1126,30 +836,6 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+         gamepad_type = self.gamepad_type_keys[gamepad_type_idx]
+         gamepad_config.set_gamepad_type(gamepad_type)
+ 
+-        autostart_enabled = self.autostartCheckBox.isChecked()
+-        display_config.set_autostart_enabled(autostart_enabled)
+-        if not apply_xdg_autostart(autostart_enabled):
+-            QMessageBox.warning(self, _("Error"), _("Failed to update xdg-autostart entry."))
+-
+-        start_minimized = self.startMinimizedCheckBox.isChecked()
+-        display_config.set_start_minimized(start_minimized)
+-
+-        tray_menu_mode_idx = self.trayMenuModeCombo.currentIndex()
+-        tray_menu_mode = self.tray_menu_mode_keys[tray_menu_mode_idx]
+-        display_config.set_tray_menu_mode(tray_menu_mode)
+-
+-        steam_compat = self.steamCompatCheckBox.isChecked()
+-        currently_installed = is_steam_compat_tool_installed()
+-        if steam_compat and not currently_installed:
+-            add_steam_compat_tool()
+-        elif not steam_compat and currently_installed:
+-            remove_steam_compat_tool()
+-
+-        ui_config.set_disable_steam_proton_scanning(self.disableSteamProtonScanningCheckBox.isChecked())
+-
+-        if hasattr(self, 'downloadWineToSteamCheckBox'):
+-            ui_config.set_download_wine_to_steam(self.downloadWineToSteamCheckBox.isChecked())
+-
+         if hasattr(self, 'disableRuntimeDownloadCheckBox'):
+             ui_config.set_disable_runtime_download(self.disableRuntimeDownloadCheckBox.isChecked())
+         else:
+@@ -1157,8 +843,6 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+ 
+         set_user_conf_setting('MIRROR', self.downloadMirrorCombo.currentText())
+         ui_config.set_auto_download_ppdb(self.autoDownloadPPDBCheckBox.isChecked())
+-        if hasattr(self, 'autoAppImageUpdatesCheckBox'):
+-            ui_config.set_auto_appimage_updates(self.autoAppImageUpdatesCheckBox.isChecked())
+ 
+         enable_theme_store = self.enableThemeStoreCheckBox.isChecked()
+         ui_config.set_enable_theme_store(enable_theme_store)
+@@ -1198,10 +882,6 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+ 
+         self.settingsDebounceTimer.start()
+ 
+-        gamepad_connected = self.input_manager.gamepad is not None
+-        if fullscreen or (auto_fullscreen_gamepad and gamepad_connected):
+-            self.showFullScreen()
+-
+         # Apply the hide auto-install tab setting
+         if hide_autoinstall:  # Hide the tab
+             # Find the auto-install tab button and hide it
+@@ -1287,9 +967,6 @@ class MainWindowSettingsTabMixin(_MainWindowTypingBase):
+                 for column in range(obj.columnCount()):
+                     item = obj.headerItem()
+                     item.setText(column, retranslate(item.text(column)))
+-        self.steamAccountTitle.setText(_("Account") + " Steam:")
+-        self.gogAccountTitle.setText(_("Account") + " GOG:")
+-        self.egsAccountTitle.setText(_("Account") + " Epic Games:")
+         self.autoDownloadPPDBTitle.setText(
+             _("Auto download PPDB from") + " linux-gaming.ru"
+         )
+diff --git a/portprotonqt/tabs/workers.py b/portprotonqt/tabs/workers.py
+--- a/portprotonqt/tabs/workers.py
++++ b/portprotonqt/tabs/workers.py
+@@ -28,7 +28,6 @@ class MainWindowWorkersMixin:
+             "autoInstallScriptLoadThread": None,
+             "autoInstallCustomDataThread": None,
+             "appimageUpdateWorker": None,
+-            "appImageIntegrationWorker": None,
+             "gogdlUpdateWorker": None,
+             "initialCommandWorker": None,
+             "_gpu_settings_worker": None,
+diff --git a/portprotonqt/tray_manager.py b/portprotonqt/tray_manager.py
+--- a/portprotonqt/tray_manager.py
++++ b/portprotonqt/tray_manager.py
+@@ -259,7 +259,7 @@ class TrayManager:
+         if self.main_window.isVisible():
+             self.main_window.hide()
+         else:
+-            self.main_window.show()
++            self.main_window.showFullScreen()
+             self.main_window.raise_()
+             self.main_window.activateWindow()
+ 
+@@ -282,10 +282,8 @@ class TrayManager:
+             target_menu.addAction(action)
+ 
+     def switch_tab(self, index: int) -> None:
+-        if not self.main_window.isVisible():
+-            self.main_window.show()
+-        if self.main_window.isMinimized():
+-            self.main_window.showNormal()
++        if not self.main_window.isVisible() or self.main_window.isMinimized():
++            self.main_window.showFullScreen()
+         self.main_window.switchTab(index)
+         self.main_window.raise_()
+         self.main_window.activateWindow()
+diff --git a/tests/test_appimage_updater.py b/tests/test_appimage_updater.py
+--- a/tests/test_appimage_updater.py
++++ b/tests/test_appimage_updater.py
+@@ -36,11 +36,11 @@ def test_update_dialog_done_disables_input_mode() -> None:
+     assert app is not None
+ 
+ 
+-def test_auto_appimage_updates_config_roundtrip(tmp_path: Path) -> None:
++def test_android_disables_appimage_updates_even_if_enabled_in_config(tmp_path: Path) -> None:
+     config = UIConfig(config_file=tmp_path / "PortProtonQt.conf")
+ 
+-    assert config.get_auto_appimage_updates() is True
+-    config.set_auto_appimage_updates(False)
++    assert config.get_auto_appimage_updates() is False
++    config.set_auto_appimage_updates(True)
+ 
+     assert config.get_auto_appimage_updates() is False
+ 
+diff --git a/tests/test_json_tools.py b/tests/test_json_tools.py
+--- a/tests/test_json_tools.py
++++ b/tests/test_json_tools.py
+@@ -26,6 +26,16 @@ def test_wine_url_ignores_unexpected_metadata() -> None:
+     assert json_tools._wine_url(metadata, "missing") == ""
+ 
+ 
++def test_droiddeck_proton_version_requires_arm64_archive() -> None:
++    release = {"tag_name": "DroidDeck-Proton-99-10", "assets": [
++        {"name": "DroidDeck-Proton-99-10-x86_64.tar.gz"},
++        {"name": "DroidDeck-Proton-99-10-aarch64.sha512sum"},
++    ]}
++    assert json_tools._droiddeck_proton_version(release) == ""
++    release["assets"].append({"name": "DroidDeck-Proton-99-10-aarch64.tar.gz"})
++    assert json_tools._droiddeck_proton_version(release) == "DroidDeck-Proton-99-10-aarch64"
++
++
+ def test_epic_manifest_fields_reads_launcher_values(tmp_path: Path) -> None:
+     manifest_path = tmp_path / "game.item"
+     manifest_path.write_bytes(orjson.dumps({
+diff --git a/tests/test_portproton_scripts.py b/tests/test_portproton_scripts.py
+--- a/tests/test_portproton_scripts.py
++++ b/tests/test_portproton_scripts.py
+@@ -2,11 +2,54 @@
+ import os
+ import shutil
+ import subprocess
++import sys
+ from pathlib import Path
+ 
+ from pytest import mark, skip
+ 
+ 
++def test_android_default_droiddeck_proton_download(tmp_path: Path) -> None:
++    scripts = Path("build-aux/share/portproton/scripts")
++    helper = (scripts / "functions_helper").read_text()
++    downloader = "gui_proton_downloader () {" + helper.split("gui_proton_downloader () {", 1)[1].split(
++        "export -f gui_proton_downloader", 1,
++    )[0]
++    result = subprocess.run(
++        ["bash", "-c", '''
++check_variables () { [[ -n ${!1} ]] || export "$1=$2"; }
++try_remove_file () { :; }
++create_new_dir () { mkdir -p "$1"; }
++print_info () { :; }
++fatal () { echo "$*" >&2; exit 1; }
++curl () {
++    [[ ${*: -1} == https://api.github.com/repos/Droid-Deck/DroidDeck-Proton/releases/latest ]] || exit 1
++    [[ ${offline:-0} == 0 ]] || return 1
++    echo '{"tag_name":"DroidDeck-Proton-99-10","assets":[{"name":"DroidDeck-Proton-99-10-aarch64.tar.gz"}]}'
++}
++python_module () { local module="$1"; shift; "$python" -m "portprotonqt.scripts_utils.$module" "$@"; }
++edit_db_from_gui () { fatal "Default runner must not be pinned to the downloaded version"; }
++try_download () { printf '%s\\n' "$1" "$3"; }
++unpack () { mkdir -p "$2/$PW_WINE_USE"; }
++source "$1"
++python="$2"
++PW_EXE_FILE=game.exe
++''' + downloader + '''
++[[ $PW_WINE_USE == DROIDDECK_PROTON ]] || exit 1
++gui_proton_downloader "$PW_WINE_USE" || exit 1
++mkdir -p "$PORT_DATA_PATH/data/dist/DROIDDECK-PROTON-99-9-AARCH64"
++offline=1 gui_proton_downloader DROIDDECK_PROTON || exit 1
++[[ $PW_WINE_USE == DroidDeck-Proton-99-10-aarch64 ]]
++''', "bash", str(scripts / "var"), sys.executable],
++        env={"PATH": os.defpath, "PORT_DATA_PATH": str(tmp_path)},
++        capture_output=True, text=True, check=True,
++    )
++    assert result.stdout.splitlines() == [
++        "https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/"
++        "DroidDeck-Proton-99-10/DroidDeck-Proton-99-10-aarch64.tar.gz",
++        "no_mirror",
++    ]
++
++
+ @mark.parametrize("case", [
+     ("0", "0", "", ""),
+     ("1", "1", "", ""),
+diff --git a/tests/test_proton_manager.py b/tests/test_proton_manager.py
+--- a/tests/test_proton_manager.py
++++ b/tests/test_proton_manager.py
+@@ -15,6 +15,40 @@ from portprotonqt.dialogs.wine_extractor import ExtractionThread
+ from portprotonqt.tabs import library_tab
+ 
+ 
++def test_droiddeck_proton_source_filters_archives_for_arm64(monkeypatch: pytest.MonkeyPatch) -> None:
++    from unittest.mock import Mock
++    from portprotonqt.dialogs.wine_loader import load_droiddeck_proton
++    import portprotonqt.dialogs.proton_manager as module
++
++    session = Mock()
++    names = [
++        "DroidDeck-Proton-11-14.6-aarch64.tar.gz",
++        "DroidDeck-Proton-11-14.6-x86_64.tar.gz",
++        "DroidDeck-Proton-11-14.6-aarch64.sha512sum",
++    ]
++    base = "https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/DroidDeck-Proton-11-14.6/"
++    session.get.return_value.json.return_value = [{"draft": False, "assets": [
++        {"name": name, "browser_download_url": base + name, "size": 2**20}
++        for name in names
++    ]}]
++    entries = load_droiddeck_proton(session)
++    assert [entry["name"] for entry in entries] == names[:2]
++    monkeypatch.setattr(module.platform, "machine", lambda: "aarch64")
++    assert ProtonManager.filter_entries_by_cpu_level(None, entries, "DroidDeck-Proton") == [
++        {"name": names[0], "url": base + names[0], "size_human": "1.0 MiB"},
++    ]
++
++
++def test_droiddeck_proton_source_is_optional() -> None:
++    from unittest.mock import Mock
++    from requests.exceptions import Timeout
++    from portprotonqt.dialogs.wine_loader import load_droiddeck_proton
++
++    session = Mock()
++    session.get.side_effect = Timeout()
++    assert load_droiddeck_proton(session) == []
++
++
+ def test_nested_manager_registers_input_before_connecting_hints(monkeypatch: pytest.MonkeyPatch) -> None:
+     from unittest.mock import MagicMock
+     from PySide6.QtWidgets import QDialog, QPushButton
