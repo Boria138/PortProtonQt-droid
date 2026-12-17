@@ -2,6 +2,8 @@ name: Build PortProtonQt for Android
 
 on:
   workflow_dispatch:
+  push:
+    branches: [quest]
 
 permissions:
   contents: read
@@ -12,6 +14,12 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
+      - name: Test Quest pointer and gestures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libopenxr-dev
+          g++ -std=c++17 quest/test_input.cpp -o "$RUNNER_TEMP/test-quest"
+          "$RUNNER_TEMP/test-quest"
       - name: Fetch PortProtonQt main
         id: portprotonqt
         run: |
@@ -132,6 +140,7 @@ jobs:
           compression-level: 0
 
   prerelease:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     name: Publish APK pre-release
     runs-on: ubuntu-24.04
     needs: apk

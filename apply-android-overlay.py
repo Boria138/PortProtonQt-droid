@@ -4,6 +4,7 @@
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 
@@ -361,11 +362,24 @@ def apply(root: Path) -> None:
             for key, label in zip(("title", "themes", "custom", "export", "import", "confirm", "copying", "done", "failed"), labels)
         )
         replace(src / "res" / locale / "portprotonqt.xml", '</resources>', strings + '</resources>')
-    # Exclude these pages from both navigation and Arrange pages, even with a saved layout.
+    # The VR page is only exposed on supported Quest headsets.
+    quest = Path(__file__).resolve().parent / "quest"
+    subprocess.run(["git", "apply", "--no-index", str(quest / "droiddeck.patch")], cwd=root, check=True)
+    shutil.copyfile(quest / "quest_input.h", src / "cpp/questxr/quest_input.h")
+    for locale, keys, screen, enter, gestures in (
+        ("values", "Keyboard", "Virtual screen", "Enter", "Index pinch or trigger to click. Right middle pinch to right-click, drag to scroll. Touch grip for right click, stick to scroll. Hold Menu or pinch the left middle finger and thumb for 1.2 s to exit the screen."),
+        ("values-ru", "Клавиатура", "Виртуальный экран", "Открыть", "Указательный палец или курок для клика. Правый средний палец для правого клика, движение вверх и вниз для прокрутки. На Touch используйте хват и стик. Для выхода удерживайте Menu или соедините большой и средний пальцы левой руки на 1,2 с."),
+    ):
+        replace(src / "res" / locale / "portprotonqt.xml", "</resources>",
+                f'    <string name="quest_keys">{keys}</string>\n'
+                f'    <string name="ppqt_screen">{screen}</string>\n'
+                f'    <string name="ppqt_enter">{enter}</string>\n'
+                f'    <string name="ppqt_gestures">{gestures}</string>\n</resources>')
+
     drawer_pages = code / "ui/SessionDrawerPage.kt"
     replace(drawer_pages, '    DrawerPages.order.filter {\n',
             '    DrawerPages.order.filter {\n'
-            '        it != SessionDrawerPage.VR && it != SessionDrawerPage.GAMES &&\n')
+            '        (it != SessionDrawerPage.VR || com.droiddeck.launcher.session.QuestExperimental.isSupported()) && it != SessionDrawerPage.GAMES &&\n')
 
     # Keep both supported engines. Read old LSFG selections as Off without rewriting preferences.
     frame_gen_menu = code / "ui/FrameGenMenu.kt"
