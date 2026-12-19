@@ -1,0 +1,1381 @@
+DroidDeck: Android-оболочка PortProtonQt
+
+База: de9c8ededf9145c8ba3acd1647c61aa787dca043.
+Применяется для обоих GPU; для Adreno следом идёт droiddeck-adreno.patch.
+
+Карта изменений:
+  app/build.gradle, tools/: облегчённая сборка, упаковка PRoot, DirectAudio,
+    PowerVR и фикса DiRT; проверка содержимого APK и сигнал о готовности кэша CI.
+  runtime/, session/: PRoot для распаковки и запуска AppImage, язык Linux-сессии,
+    диагностика распаковки и вызов кода хранения архива Linux-среды.
+  AndroidManifest.xml, res/: отдельный пакет, установка во внутреннюю память
+    и подключение иконок PortProtonQt.
+  Новые Kotlin-файлы, иконки и переводы лежат отдельно в assets/droiddeck/.
+  FrontEndActivity.kt, HomeActivity.kt, ui/, core/, gpu/, ProtonMenu.kt:
+    интерфейс запуска PortProtonQt, настройки Linux-среды и доступа к файлам;
+    отключение ненужных магазинов, Steam-интеграции и настроек очков.
+
+diff --git a/app/build.gradle b/app/build.gradle
+index 758243a..803927b 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -101,6 +101,9 @@ def prootPackPin = rootProject.file('tools/packs/proot/release.env').readLines()
+     .findAll { it.contains('=') && !it.startsWith('#') }
+     .collectEntries { def kv = it.split('=', 2); [(kv[0].trim()): kv[1].trim()] }
+ def addonPacks = ['proot', 'directaudio', 'tracking', 'xbox', 'comet', 'butler', 'powervr', 'ubisoft', 'rockstar', 'dirt', 'epic'].collectEntries { name ->
++    if (!(name in ['proot', 'directaudio', 'powervr', 'dirt'])) {
++        return [(name): [sha256: '', size: 0L]]
++    }
+     def pack = file("build/packs/${name}.tar.zst")
+     if (!pack.isFile()) {
+         if (ciBuild && !unitTestsOnly) throw new GradleException("Add-on pack ${pack} is missing: run tools/packs/build.sh app/build/packs")
+@@ -138,7 +141,7 @@ android {
+         .asText.get().readLines().find { it.startsWith('CI_ANDROID_NDK_VERSION=') }.split('=', 2)[1].trim()
+ 
+     defaultConfig {
+-        applicationId "com.droiddeck.launcher"
++        applicationId "ru.linux_gaming.portprotonqt"
+         minSdkVersion 26
+         targetSdkVersion 34
+         versionCode 21
+@@ -334,14 +337,13 @@ def stageGogNotices = tasks.register('stageGogNotices', Copy) {
+ android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('gogNotices'))
+ tasks.named('preBuild').configure { dependsOn(stageGogNotices) }
+ 
+-if (!ciBuild) {
++// PortProtonQt bundles its runtime packs in CI too.
+     def stageLocalPacks = tasks.register('stageLocalPacks', Sync) {
+         from(layout.buildDirectory.dir('packs')) { include '*.tar.zst' }
+         into(layout.buildDirectory.dir('localPackAssets/packs'))
+     }
+     android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('localPackAssets'))
+     tasks.named('preBuild').configure { dependsOn(stageLocalPacks) }
+-}
+ 
+ def verifyRuntimeInputs = tasks.register('verifyRuntimeInputs', Exec) {
+     mustRunAfter(stageSessionScripts, stageRuntimeAssets)
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index d63221b..28ad326 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -1,6 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+-    xmlns:tools="http://schemas.android.com/tools">
++    xmlns:tools="http://schemas.android.com/tools"
++    android:installLocation="internalOnly">
+ 
+     <queries>
+         <package android:name="cn.nubia.gamelauncher" />
+@@ -88,7 +89,7 @@
+         android:allowBackup="false"
+         android:allowAudioPlaybackCapture="true"
+         android:icon="@mipmap/ic_launcher"
+-        android:label="@string/app_name"
++        android:label="PortProtonQt"
+         android:theme="@style/AppTheme"
+         android:hardwareAccelerated="true"
+         android:largeHeap="true"
+diff --git a/app/src/main/java/com/droiddeck/launcher/FrontEndActivity.kt b/app/src/main/java/com/droiddeck/launcher/FrontEndActivity.kt
+index fd0e439..0530620 100644
+--- a/app/src/main/java/com/droiddeck/launcher/FrontEndActivity.kt
++++ b/app/src/main/java/com/droiddeck/launcher/FrontEndActivity.kt
+@@ -130,7 +130,6 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
+     private var ready by mutableStateOf(false)
+     private var removalPending by mutableStateOf(false)
+     private var available by mutableStateOf<LinuxRuntimeInstaller.Release?>(null)
+-    private var catalogFresh = false
+     private var componentsQueueBusy by mutableStateOf(false)
+     private var busy by mutableStateOf(false)
+     private var stage by mutableStateOf("")
+@@ -321,6 +320,15 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
+         val then = onSavePicked.also { onSavePicked = null } ?: return@registerForActivityResult
+         if (r.resultCode == RESULT_OK) InAppFilePicker.pickedFile(r.data)?.let(then)
+     }
++    private val pickRuntimeArchive = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
++        if (uri != null) restoreRuntimeArchive(uri)
++    }
++
++    private val pickThemesImport = portProtonFolderPicker(themes = true, importing = true)
++    private val pickThemesExport = portProtonFolderPicker(themes = true, importing = false)
++    private val pickCustomImport = portProtonFolderPicker(themes = false, importing = true)
++    private val pickCustomExport = portProtonFolderPicker(themes = false, importing = false)
++
+     private val pickSessionLogExport = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+         val folder = pendingSessionLogExport.also { pendingSessionLogExport = null } ?: return@registerForActivityResult
+         if (uri != null) {
+@@ -1421,8 +1429,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
+             androidx.compose.runtime.LaunchedEffect(prootPack) {
+                 if (prootPack == com.droiddeck.launcher.core.AddonPack.State.Ready && installed == null) refresh()
+             }
+-            val appsTabShown = "android-apps" !in com.droiddeck.launcher.ui.NavTabs.hidden
+-            androidx.compose.runtime.LaunchedEffect(appsTabShown) { if (appsTabShown && androidApps.isEmpty()) refreshAndroidApps() }
++            androidx.compose.runtime.LaunchedEffect(Unit) { if (androidApps.isEmpty()) refreshAndroidApps() }
+             val frostShown = frostShown()
+             androidx.compose.runtime.LaunchedEffect(frostShown) { frost.show(frostShown) }
+             val frostChoice = if (frostShown) com.droiddeck.launcher.ui.FrostChoice(frostTransparency, frostCards, frostCardTransparency) else null
+@@ -1620,6 +1627,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
+                             (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(g.name, link))
+                             android.widget.Toast.makeText(this, R.string.game_link_copied, android.widget.Toast.LENGTH_SHORT).show()
+                         },
++                        onPortProton = { openPortProtonQt() },
+                         onDesktop = {
+                             startSession(Intent(this, SessionActivity::class.java)
+                                 .putExtra(SessionService.EXTRA_MODE, SessionService.MODE_DESKTOP))
+@@ -1661,6 +1669,8 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
+                         onInstallPackage = { id -> installPackage(id) },
+                         onRemovePackage = { id -> removePackage(id) },
+                         onRuntime = { onRuntimeButton() },
++                        onRestoreRuntime = { pickRuntimeArchive.launch(arrayOf("*/*")) },
++                        onPortProtonData = { themes, importing -> openPortProtonFolder(themes, importing) },
+                         onVkBridge = { on ->
+                             SessionPrefs.setVkBridge(this, on); SessionPrefs.setMaliFallbackByAuto(this, ""); vkBridge = on
+                             if (!on) com.droiddeck.launcher.session.ComponentsManager.settleAutoDxvk(this)
+@@ -2098,7 +2108,6 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
+             SessionPrefs.setMicAsked(this)
+         }
+         if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), 1)
+-        com.droiddeck.launcher.session.Onboarding.onFirstRunReady = firstRunReady
+         Thread({ com.droiddeck.launcher.stores.StoreAccounts.encryptAll(this) }, "store-credentials").start()
+         if (!SessionState.running) Thread({
+             com.droiddeck.launcher.session.LogMigration.run(this)
+@@ -2146,7 +2155,6 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
+         if (intent.action != Intent.ACTION_MAIN && !(cold && intent.action == null)) return
+         if (isFinishing || isDestroyed) return
+         when (SessionPrefs.startupSession(this)) {
+-            SessionPrefs.STARTUP_STEAM -> startSteamSession()
+             SessionPrefs.STARTUP_DESKTOP -> startSession(Intent(this, SessionActivity::class.java)
+                 .putExtra(SessionService.EXTRA_MODE, SessionService.MODE_DESKTOP))
+         }
+@@ -2466,7 +2474,6 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
+         drivers.checkOnOpen()
+         resumeInterruptedPackages()
+         protons.checkUpdates()
+-        catalogFresh = false
+         if (!SessionState.running && !componentsQueueBusy && !LinuxRuntimeInstaller.isBusy()) {
+             componentsQueueBusy = true
+             Thread({
+@@ -2482,7 +2489,6 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
+                 ui.post {
+                     componentsQueueBusy = false
+                     if (showComponents) components.refreshComponents()
+-                    autoUpdateRuntime()
+                 }
+             }, "components-queue").start()
+         } else if (showComponents) components.refreshComponents()
+@@ -3586,7 +3592,6 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
+         vkBridgeSafe = SessionPrefs.vkBridgeSafe(this)
+         bridgeProtonDxvk = SessionPrefs.bridgeProtonDxvk(this)
+         removalPending = LinuxRuntimeInstaller.hasRemovalPending(this)
+-        ui.post { autoUpdateRuntime() }
+         Thread({ com.droiddeck.launcher.session.Onboarding.recheck(this) }, "onboarding-recheck").start()
+         frameGenLabel = FrameGen.label(this)
+         romsDir = SessionPrefs.romsDir(this).takeIf { it.isNotEmpty() }
+@@ -3713,6 +3718,150 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
+         }, "library").start()
+     }
+ 
++    private fun openPortProtonFolder(themes: Boolean, importing: Boolean) {
++        if (!canTransferPortProtonData()) return
++        val picker = when {
++            themes && importing -> pickThemesImport
++            themes -> pickThemesExport
++            importing -> pickCustomImport
++            else -> pickCustomExport
++        }
++        picker.launch(null)
++    }
++
++    private fun canTransferPortProtonData() =
++        LinuxRuntime.isInstalled(this) && !busy && !SessionState.running && !runtimeChangesBlocked()
++
++    private fun portProtonFolderPicker(themes: Boolean, importing: Boolean) =
++        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
++            if (uri != null && canTransferPortProtonData()) {
++                if (importing) {
++                    val category = getString(if (themes) R.string.ppqt_data_themes else R.string.ppqt_data_custom)
++                    android.app.AlertDialog.Builder(this)
++                        .setMessage(getString(R.string.ppqt_data_confirm, category))
++                        .setNegativeButton(android.R.string.cancel, null)
++                        .setPositiveButton(android.R.string.ok) { _, _ -> transferPortProtonData(uri, themes, true) }
++                        .show()
++                } else {
++                    transferPortProtonData(uri, themes, false)
++                }
++            }
++        }
++
++    private fun transferPortProtonData(uri: Uri, themes: Boolean, importing: Boolean) {
++        if (!canTransferPortProtonData()) return
++        busy = true
++        stage = getString(R.string.ppqt_data_copying)
++        percent = -1
++        Thread({
++            val result = runCatching {
++                com.droiddeck.launcher.runtime.PortProtonData.transfer(applicationContext, uri, themes, importing)
++            }
++            ui.post {
++                busy = false
++                if (isFinishing || isDestroyed) return@post
++                val message = result.fold(
++                    onSuccess = { getString(R.string.ppqt_data_done) },
++                    onFailure = { getString(R.string.ppqt_data_failed, it.message ?: it.toString()) },
++                )
++                android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show()
++            }
++        }, "portproton-data").start()
++    }
++
++    private fun restoreRuntimeArchive(uri: Uri) {
++        val release = available ?: return
++        if (runtimeChangesBlocked()) return
++        busy = true
++        stage = getString(R.string.ppqt_restore_runtime_check)
++        percent = -1
++        Thread({
++            val result = runCatching {
++                com.droiddeck.launcher.runtime.RuntimeArchive.restore(applicationContext, uri, release)
++            }
++            ui.post {
++                busy = false
++                if (isFinishing || isDestroyed) return@post
++                result.onSuccess { install(release) }.onFailure { error ->
++                    android.widget.Toast.makeText(this, error.message ?: error.toString(), android.widget.Toast.LENGTH_LONG).show()
++                }
++            }
++        }, "runtime-restore").start()
++    }
++
++    private fun offerPortProtonStorageAccess(): Boolean {
++        val modern = android.os.Build.VERSION.SDK_INT >= 30
++        val permission = android.Manifest.permission.WRITE_EXTERNAL_STORAGE
++        val granted = if (modern) android.os.Environment.isExternalStorageManager()
++            else checkSelfPermission(permission) == android.content.pm.PackageManager.PERMISSION_GRANTED
++        val prefs = getSharedPreferences("portprotonqt", MODE_PRIVATE)
++        val skipKey = "skip_shared_storage_prompt"
++        if (granted || prefs.getBoolean(skipKey, false)) return false
++
++        android.app.AlertDialog.Builder(this)
++            .setTitle(R.string.ppqt_storage_title)
++            .setMessage(R.string.ppqt_storage_hint)
++            .setPositiveButton(R.string.ppqt_storage_allow) { _, _ ->
++                if (modern) {
++                    try {
++                        startActivity(Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
++                            Uri.fromParts("package", packageName, null)))
++                    } catch (error: android.content.ActivityNotFoundException) {
++                        android.util.Log.w("PortProtonQt", "Shared storage settings unavailable", error)
++                        android.widget.Toast.makeText(this, R.string.ppqt_storage_settings_error, android.widget.Toast.LENGTH_LONG).show()
++                    }
++                } else {
++                    requestPermissions(arrayOf(permission), 0x5050)
++                }
++            }
++            .setNegativeButton(R.string.ppqt_storage_skip) { _, _ ->
++                prefs.edit().putBoolean(skipKey, true).apply()
++                openPortProtonQt()
++            }
++            .show()
++        return true
++    }
++
++    private fun openPortProtonQt() {
++        if (busy || LinuxRuntimeInstaller.isBusy()) return
++        if (offerPortProtonStorageAccess()) return
++        if (!LinuxRuntime.isInstalled(this)) {
++            onRuntimeButton()
++            return
++        }
++        busy = true
++        stage = "Preparing PortProtonQt…"
++        percent = -1
++        Thread({
++            val result = runCatching {
++                com.droiddeck.launcher.runtime.BundledPortProton.prepare(applicationContext) { progress ->
++                    ui.post { stage = progress }
++                }
++            }.onFailure { error ->
++                android.util.Log.e("PortProtonQt", "Bundled AppImage preparation failed", error)
++            }
++            ui.post {
++                busy = false
++                if (isFinishing || isDestroyed) return@post
++                result.onSuccess { item ->
++                    com.droiddeck.launcher.store.UserAppsState.refresh(this)
++                    val args = arrayOf(item.guestDir)
++                    startSession(Intent(this, SessionActivity::class.java)
++                        .putExtra(SessionService.EXTRA_MODE, SessionService.MODE_RUN)
++                        .putExtra(SessionService.EXTRA_PROGRAM, com.droiddeck.launcher.runtime.AppImageManager.LAUNCHER)
++                        .putExtra(SessionService.EXTRA_PROGRAM_ARGS, args))
++                }.onFailure { error ->
++                    val dialog = android.app.AlertDialog.Builder(this)
++                        .setTitle("PortProtonQt")
++                        .setMessage(error.message ?: error.toString())
++                        .setPositiveButton(android.R.string.ok, null)
++                        .show()
++                    dialog.findViewById<android.widget.TextView>(android.R.id.message)?.setTextIsSelectable(true)
++                }
++            }
++        }, "portprotonqt-import").start()
++    }
++
+     private fun onRuntimeButton() {
+         if (runtimeChangesBlocked()) return
+         val release = available
+@@ -3941,7 +4090,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
+ 
+     private fun install(release: LinuxRuntimeInstaller.Release) {
+         com.droiddeck.launcher.runtime.RuntimeInstallService.start(this, release)
+-        followRuntimeOperation(onboarding = true) { listener -> LinuxRuntimeInstaller.install(this, release, listener) }
++        followRuntimeOperation { listener -> LinuxRuntimeInstaller.install(this, release, listener) }
+     }
+ 
+     private fun followRuntimeOperation(onboarding: Boolean = false, run: (LinuxRuntimeInstaller.ProgressListener) -> Boolean?) {
+@@ -3967,35 +4116,17 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
+                 }
+                 refresh()
+                 com.droiddeck.launcher.agent.AgentHost.refresh(this)
+-                if (ok == true && LinuxRuntime.isInstalled(this)) { protons.checkUpdates(); protons.ensureSteamClient() }
+                 if (autoSteamPending) { autoSteamPending = false; autoStartSteam() }
+             }
+         }, "runtime-operation").start()
+     }
+ 
+-    private fun autoUpdateRuntime() {
+-        val release = available?.takeIf { catalogFresh } ?: return
+-        if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) || runtimeChangesBlocked() || removalPending) return
+-        if (com.droiddeck.launcher.session.SessionSnapshots.any(this)) return
+-        if (installed != null) com.droiddeck.launcher.runtime.RuntimeAutoUpdate.seed(this)
+-        if (release.version == installed) return
+-        if (installed == null && (OfflineMode.enabled(this) || !com.droiddeck.launcher.core.DeviceSupport.canDraw(this) ||
+-                !com.droiddeck.launcher.frontend.AutoComponents.online(this) || com.droiddeck.launcher.frontend.AutoComponents.firstRunHeldBack(this))) return
+-        if (com.droiddeck.launcher.runtime.RuntimeAutoUpdate.claim(this, installed, release.version)) {
+-            Log.i(TAG, "runtime: installing ${release.version} over ${installed ?: "nothing"} by itself")
+-            if (installed == null) protons.prefetchOwn()
+-            install(release)
+-        }
+-    }
+-
+     private fun checkCatalog() {
+         val release = LinuxRuntimeInstaller.fetchRelease()
+         Log.i(TAG, "catalog: " + (release?.version ?: "unreachable"))
+         ui.post {
+             if (release == null) return@post
+             available = release
+-            catalogFresh = true
+-            autoUpdateRuntime()
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/droiddeck/launcher/HomeActivity.kt b/app/src/main/java/com/droiddeck/launcher/HomeActivity.kt
+index 0f3a37e..9ef021c 100644
+--- a/app/src/main/java/com/droiddeck/launcher/HomeActivity.kt
++++ b/app/src/main/java/com/droiddeck/launcher/HomeActivity.kt
+@@ -3,7 +3,6 @@ package com.droiddeck.launcher
+ import android.app.Activity
+ import android.content.Intent
+ import android.os.Bundle
+-import com.droiddeck.launcher.session.SessionService
+ import com.droiddeck.launcher.session.SessionState
+ 
+ class HomeActivity : Activity() {
+@@ -15,25 +14,17 @@ class HomeActivity : Activity() {
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+         requestedOrientation = com.droiddeck.launcher.core.AppUiPrefs.orientation(this)
+-        routeHome()
++        if (HomeApp.isHomeScreenEnabled(this)) routeHome() else finish()
+     }
+ 
+     private fun routeHome() {
+-        val destination = if (HomeApp.isActiveSteamSession() && !SessionState.pipActive) {
+-            Intent(this, SessionActivity::class.java)
+-                .setAction(SessionService.ACTION_HOME_GUIDE)
+-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+-        } else {
+-            Intent(this, FrontEndActivity::class.java)
+-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+-                .apply {
+-                    val page = com.droiddeck.launcher.core.AppUiPrefs.homePage(this@HomeActivity)
+-                    if (page != com.droiddeck.launcher.core.AppUiPrefs.HOME_PAGE_STEAM) {
+-                        putExtra(com.droiddeck.launcher.stores.download.StoreDownloadService.EXTRA_NAV, page)
+-                    }
+-                }
+-        }
+-        if (SessionState.pipActive && destination.component?.className == FrontEndActivity::class.java.name) HomeApp.showFrontEnd(this, destination)
++        val page = com.droiddeck.launcher.core.AppUiPrefs.homePage(this)
++        val destinationPage = if (page == com.droiddeck.launcher.core.AppUiPrefs.HOME_PAGE_APPS) page else "desktop"
++        val destination = Intent(this, FrontEndActivity::class.java)
++            .setAction("$packageName.action.HOME")
++            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
++            .putExtra(com.droiddeck.launcher.stores.download.StoreDownloadService.EXTRA_NAV, destinationPage)
++        if (SessionState.pipActive) HomeApp.showFrontEnd(this, destination)
+         else startActivity(destination)
+         finish()
+     }
+diff --git a/app/src/main/java/com/droiddeck/launcher/ProtonMenu.kt b/app/src/main/java/com/droiddeck/launcher/ProtonMenu.kt
+index b6799bd..6ff325d 100644
+--- a/app/src/main/java/com/droiddeck/launcher/ProtonMenu.kt
++++ b/app/src/main/java/com/droiddeck/launcher/ProtonMenu.kt
+@@ -177,8 +177,6 @@ internal class ProtonMenu(
+                 } finally {
+                     Operation.checking.set(false)
+                 }
+-                ensureAutoUpdates()
+-                ensureSteamClient()
+             }
+             if (!published) Operation.checking.set(false)
+         }, "proton-updates").start()
+diff --git a/app/src/main/java/com/droiddeck/launcher/core/AppUiPrefs.kt b/app/src/main/java/com/droiddeck/launcher/core/AppUiPrefs.kt
+index 50af093..306d013 100644
+--- a/app/src/main/java/com/droiddeck/launcher/core/AppUiPrefs.kt
++++ b/app/src/main/java/com/droiddeck/launcher/core/AppUiPrefs.kt
+@@ -31,7 +31,7 @@ object AppUiPrefs {
+     const val HOME_PAGE_APPS = "android-apps"
+ 
+     val homePageOptions = listOf(
+-        HOME_PAGE_STEAM to R.string.rail_steam,
++        HOME_PAGE_STEAM to R.string.ppqt_home_page,
+         HOME_PAGE_APPS to R.string.content_android_apps,
+     )
+ 
+diff --git a/app/src/main/java/com/droiddeck/launcher/gpu/FrameGen.kt b/app/src/main/java/com/droiddeck/launcher/gpu/FrameGen.kt
+index 28f1161..b12a956 100644
+--- a/app/src/main/java/com/droiddeck/launcher/gpu/FrameGen.kt
++++ b/app/src/main/java/com/droiddeck/launcher/gpu/FrameGen.kt
+@@ -40,9 +40,8 @@ object FrameGen {
+             ?.takeIf { prefs.contains(it + "engine") } ?: ""
+         val engine = prefs.getString(gamePrefix + "engine", ENGINE_OFF)
+             .let { if (it == LEGACY_ENGINE_WINFG) ENGINE_DDFG else it ?: ENGINE_OFF }
+-        val target = prefs.getInt(gamePrefix + "target", 0)
++        if (engine == ENGINE_LSFG) return Mode.OFF
+         val npu = prefs.getBoolean(gamePrefix + "npu", false)
+-        if (engine == ENGINE_LSFG && target in ADAPTIVE_TARGETS) return Mode(engine, target = target, npu = npu)
+         return Mode(engine, prefs.getInt(gamePrefix + "multiplier", 2).coerceIn(2, 4), npu = npu)
+     }
+ 
+diff --git a/app/src/main/java/com/droiddeck/launcher/runtime/AppImageManager.kt b/app/src/main/java/com/droiddeck/launcher/runtime/AppImageManager.kt
+index 4fe191a..f0b445f 100644
+--- a/app/src/main/java/com/droiddeck/launcher/runtime/AppImageManager.kt
++++ b/app/src/main/java/com/droiddeck/launcher/runtime/AppImageManager.kt
+@@ -131,10 +131,13 @@ object AppImageManager {
+                 "cd \"$1\" && rm -rf squashfs-root AppDir && { $unpack; } >/dev/null && " +
+                     "rm -rf app && mv \"$(readlink -f squashfs-root)\" app && rm -f squashfs-root",
+                 "extract", "$GUEST_DIR/${dir.name}",
+-            ), logName = "appimage-import", linkDir = links) { line -> if (out.length < 2000) out.appendLine(line) }
++            ), logName = "appimage-import", linkDir = links) { line ->
++                out.appendLine(line.takeLast(2000))
++                if (out.length > 6000) out.delete(0, out.length - 6000)
++            }
+             if (status != 0 || !File(dir, "app").isDirectory) {
+                 listOf("squashfs-root", "AppDir").forEach { FileUtils.delete(File(dir, it)) }
+-                return out.lines().lastOrNull { it.isNotBlank() }?.let { context.getString(R.string.appimg_extract_failed_detail, it) }
++                return out.toString().trim().takeIf { it.isNotEmpty() }?.let { context.getString(R.string.appimg_extract_failed_detail, it) }
+                     ?: context.getString(R.string.appimg_extract_failed)
+             }
+             copyLinkedFiles(File(dir, "app"), links)
+diff --git a/app/src/main/java/com/droiddeck/launcher/runtime/LinuxRuntimeInstaller.java b/app/src/main/java/com/droiddeck/launcher/runtime/LinuxRuntimeInstaller.java
+index e729ec7..18de895 100644
+--- a/app/src/main/java/com/droiddeck/launcher/runtime/LinuxRuntimeInstaller.java
++++ b/app/src/main/java/com/droiddeck/launcher/runtime/LinuxRuntimeInstaller.java
+@@ -388,7 +388,8 @@ public final class LinuxRuntimeInstaller {
+                 return fail("Cannot download proot", AddonPack.PROOT.getFailure());
+             if (!AddonPack.DIRECTAUDIO.await(context, () -> true, packProgress(listener, downloading)))
+                 return fail("Cannot download DirectAudio", AddonPack.DIRECTAUDIO.getFailure());
+-            boolean ok = Downloader.downloadFile(release.url, archive, true, release.sha256, (fraction) -> {
++            boolean cached = archive.isFile() && release.sha256.equalsIgnoreCase(Hashes.sha256(archive));
++            boolean ok = cached || Downloader.downloadFile(release.url, archive, true, release.sha256, (fraction) -> {
+                 if (listener != null) {
+                     listener.onProgress(Step.DOWNLOADING, downloading,
+                             fraction < 0 ? -1 : Math.round(fraction * 100f));
+@@ -400,9 +401,10 @@ public final class LinuxRuntimeInstaller {
+             }
+ 
+             if (listener != null) listener.onProgress(Step.VERIFYING, context.getString(R.string.rtinst_verifying), -1);
+-            String actual = Hashes.sha256(archive);
++            String actual = cached ? release.sha256 : Hashes.sha256(archive);
+             if (!release.sha256.equalsIgnoreCase(actual))
+                 return fail("Runtime checksum mismatch", "wanted " + release.sha256 + ", got " + actual);
++            if (!cached) RuntimeArchive.keepDownload(context, archive);
+ 
+             File root = LinuxRuntime.rootDir(context);
+             File staging = new File(root.getParentFile(), LinuxRuntime.DIR + ".new");
+diff --git a/app/src/main/java/com/droiddeck/launcher/runtime/NativeGuest.kt b/app/src/main/java/com/droiddeck/launcher/runtime/NativeGuest.kt
+index a1c7990..19b64e5 100644
+--- a/app/src/main/java/com/droiddeck/launcher/runtime/NativeGuest.kt
++++ b/app/src/main/java/com/droiddeck/launcher/runtime/NativeGuest.kt
+@@ -21,16 +21,14 @@ object NativeGuest {
+         return listed.map { it.trim() }.filter { it.startsWith("/") && File(root, it.removePrefix("/")).isFile }
+     }
+ 
+-    fun enabled(context: Context): Boolean =
+-        available(LinuxRuntime.rootDir(context))
++    fun enabled(context: Context): Boolean = false
+ 
+     /**
+      * Whether the next session will start natively. The session stages the hook from the APK before
+      * it starts, so the rootfs's loader decides, and a runtime still to be
+      * installed will have one.
+      */
+-    fun nextSession(context: Context): Boolean =
+-        willRun(LinuxRuntime.rootDir(context), LinuxRuntime.isInstalled(context))
++    fun nextSession(context: Context): Boolean = false
+ 
+     internal fun willRun(root: File, installed: Boolean): Boolean = !installed || loader(root) != null
+ 
+diff --git a/app/src/main/java/com/droiddeck/launcher/session/SessionService.kt b/app/src/main/java/com/droiddeck/launcher/session/SessionService.kt
+index 7a2ed46..64e4eba 100644
+--- a/app/src/main/java/com/droiddeck/launcher/session/SessionService.kt
++++ b/app/src/main/java/com/droiddeck/launcher/session/SessionService.kt
+@@ -915,8 +915,7 @@ class SessionService : Service() {
+             LinuxRuntime.rememberSessionBinds(sessionBindSpecs)
+             com.droiddeck.launcher.runtime.NativeGuest.command(root, guest.first(), guest.drop(1))
+         } else {
+-            val reason = if (NativeGuest.loader(root) == null) "missing glibc loader" else "missing native hook"
+-            Log.i(TAG, "guest runtime: using PRoot ($reason)")
++            Log.i(TAG, "guest runtime: using PRoot (PortProtonQt AppImage compatibility)")
+             LinuxRuntime.command(this, sessionRoot, runtimeDir, sharedStorage, binds, guest)
+         }
+ 
+@@ -1215,6 +1214,10 @@ class SessionService : Service() {
+         } else {
+             guest.add("LANG=C.UTF-8")
+         }
++        if (SessionState.mode == MODE_RUN && SessionState.program == com.droiddeck.launcher.runtime.AppImageManager.LAUNCHER) {
++            val appLocale = com.droiddeck.launcher.core.AppLanguage.effective(this)
++            DesktopLocale.language(appLocale)?.let { guest.add("LANGUAGE=$it") }
++        }
+         guest.add("DD_STEAM_LANGUAGE=" + SteamLanguage.forLocale(
+             com.droiddeck.launcher.core.AppLanguage.effective(this),
+             com.droiddeck.launcher.core.AppLanguage.system(this).country,
+diff --git a/app/src/main/java/com/droiddeck/launcher/ui/ComponentsPage.kt b/app/src/main/java/com/droiddeck/launcher/ui/ComponentsPage.kt
+index ede91c2..5474131 100644
+--- a/app/src/main/java/com/droiddeck/launcher/ui/ComponentsPage.kt
++++ b/app/src/main/java/com/droiddeck/launcher/ui/ComponentsPage.kt
+@@ -108,7 +108,7 @@ const val GPU_TAB = "gpu"
+ 
+ const val PROTON_TAB = "proton"
+ 
+-internal val LAYERS = listOf(GPU_TAB, PROTON_TAB, "dxvk", "vkd3d", "fex")
++internal val LAYERS = listOf(GPU_TAB)
+ 
+ internal fun layerStep(current: String, by: Int): String {
+     val i = LAYERS.indexOf(current).coerceAtLeast(0)
+@@ -443,6 +443,7 @@ fun ComponentsPage(
+         }
+     }
+     var narrowOpen by rememberSaveable { mutableStateOf<String?>(null) }
++    if (narrowOpen != null && narrowOpen !in LAYERS) narrowOpen = null
+     var narrowShown by remember { mutableStateOf<String?>(null) }
+     var narrowLeaving by remember { mutableStateOf(false) }
+     LaunchedEffect(narrowOpen) {
+@@ -1006,7 +1007,6 @@ private fun Stack(
+     focus: Map<String, FocusRequester>, landed: Map<String, Int>, rings: Map<String, Int>,
+     onPlaced: (String, Rect) -> Unit, onFocus: (String) -> Unit, onOpen: (String) -> Unit,
+ ) {
+-    val pal = LocalPalette.current
+     val original = stringResource(R.string.comp_tag_original)
+     val auto = stringResource(R.string.common_auto)
+     val card: @Composable (String) -> Unit = { l ->
+@@ -1029,15 +1029,6 @@ private fun Stack(
+     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+         StackHeading(stringResource(R.string.comp_this_device))
+         card(GPU_TAB)
+-        Spacer(Modifier.height(6.dp))
+-        StackHeading(stringResource(R.string.comp_this_proton))
+-        card(PROTON_TAB)
+-        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+-            Box(Modifier.padding(start = 8.dp, top = 4.dp, bottom = 4.dp).width(2.dp).fillMaxHeight().background(pal.line2))
+-            Column(Modifier.weight(1f).padding(start = 6.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+-                card("dxvk"); card("vkd3d"); card("fex")
+-            }
+-        }
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/droiddeck/launcher/ui/DesktopPage.kt b/app/src/main/java/com/droiddeck/launcher/ui/DesktopPage.kt
+index 523dfb5..023d3b2 100644
+--- a/app/src/main/java/com/droiddeck/launcher/ui/DesktopPage.kt
++++ b/app/src/main/java/com/droiddeck/launcher/ui/DesktopPage.kt
+@@ -39,7 +39,7 @@ import androidx.compose.material.icons.Icons
+ import androidx.compose.material.icons.filled.Add
+ import androidx.compose.material.icons.outlined.Apps
+ import androidx.compose.material.icons.outlined.DesktopWindows
+-import androidx.compose.material.icons.outlined.Storefront
++import androidx.compose.material.icons.outlined.Memory
+ import androidx.compose.material.icons.outlined.Terminal
+ import androidx.compose.material3.CircularProgressIndicator
+ import androidx.compose.material3.Icon
+@@ -99,43 +99,26 @@ import kotlinx.coroutines.withContext
+ private val DESKTOP_TABS = modeSheetTabs(steam = false) + SheetTab.FILES
+ 
+ @Composable
+-internal fun DesktopPage(s: FrontEndState, a: FrontEndActions, modifier: Modifier, onSelect: (String) -> Unit) {
+-    val ctx = LocalContext.current
+-    val density = LocalDensity.current
++internal fun DesktopPage(s: FrontEndState, a: FrontEndActions, modifier: Modifier) {
+     val narrow = LocalNarrowPane.current
+     val short = compactDesktop()
+     val colors = MaterialTheme.colorScheme
+-    LaunchedEffect(Unit) { UserAppsState.refresh(ctx) }
+-    LaunchedEffect(s.ready) { com.droiddeck.launcher.store.StoreState.refresh(ctx) }
+-    val installed = s.emulators.filter { it.installed }
+-    val apps = UserAppsState.items
+-    var adding by rememberSaveable { mutableStateOf(false) }
+     val mode = SessionService.MODE_DESKTOP
+     val tabs = DESKTOP_TABS.map { it to sheetTabLabel(it) }
+-    val open = if (s.desktopInstalled) stringResource(R.string.content_open_desktop) else stringResource(R.string.content_install_open_desktop)
+-    fun openFrom(at: Rect?, art: Any?, page: String) {
+-        at?.let { PageOrigin.mark(Origin(it, 16f * density.density, art = art)) }
+-        onSelect(page)
+-    }
+-
++    val open = stringResource(if (s.ready) R.string.ppqt_open else R.string.ppqt_install_runtime)
+     LiftHero(
+         key = "desktop", tabs = tabs,
+-        onOpen = a.onDesktopSettings, onPrimary = a.onDesktop,
++        onOpen = a.onDesktopSettings, onPrimary = a.onPortProton,
+         modifier = modifier.clipToBounds(),
+         start = if (narrow) 20.dp else 44.dp, bottom = 44.dp,
+         background = {
+-            DesktopWall(installed.map { it.iconRes } + apps.mapNotNull { it.icon })
+-        },
+-        scrim = { lifted ->
+-            WallFade()
+-            Box(Modifier.graphicsLayer { val v = lifted(); alpha = 1f - v; translationY = -12.dp.toPx() * v }) {
+-                DesktopDock(s, a, installed, apps, openFrom = ::openFrom)
+-            }
++            DesktopWall(emptyList())
+         },
++        scrim = { WallFade() },
+         words = {
+             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                 if (LocalConfiguration.current.screenHeightDp >= 400) Text(
+-                    stringResource(R.string.rail_desktop), fontSize = if (short) 30.sp else 42.sp, lineHeight = if (short) 34.sp else 46.sp,
++                    "PortProtonQt", fontSize = if (short) 30.sp else 42.sp, lineHeight = if (short) 34.sp else 46.sp,
+                     fontWeight = FontWeight.Black, color = colors.onBackground,
+                 )
+                 BusyChip(s)
+@@ -149,9 +132,9 @@ internal fun DesktopPage(s: FrontEndState, a: FrontEndActions, modifier: Modifie
+                 horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
+                 modifier = Modifier.horizontalScroll(rememberScrollState()),
+             ) {
+-                HeroIconButton(Icons.Outlined.Storefront, stringResource(R.string.flathub_name), FlathubTeal, "desktop:flathub") { at -> openFrom(at, null, "store") }
+-                HeroIconButton(Icons.Filled.Add, stringResource(R.string.user_apps_add), null, "desktop:add") { if (!s.busy) adding = true }
+-                if (s.desktopPresent) UninstallDesktop(enabled = !s.runtimeActionsBlocked, onUninstall = a.onRemoveDesktop)
++                HeroIconButton(Icons.Outlined.Memory, stringResource(R.string.comp_gpu_drivers), null, "desktop:gpu") {
++                    a.onComponentsTab(GPU_TAB)
++                }
+             }
+         },
+         rows = { tab ->
+@@ -162,7 +145,7 @@ internal fun DesktopPage(s: FrontEndState, a: FrontEndActions, modifier: Modifie
+             ))
+         },
+     )
+-    if (adding && !s.busy) AddAppDialog(s.ready, onDismiss = { adding = false }) { request, label -> UserAppsState.add(ctx, request, label) }
++
+ }
+ 
+ @Composable
+diff --git a/app/src/main/java/com/droiddeck/launcher/ui/FrameGenMenu.kt b/app/src/main/java/com/droiddeck/launcher/ui/FrameGenMenu.kt
+index 11731bf..8f1089b 100644
+--- a/app/src/main/java/com/droiddeck/launcher/ui/FrameGenMenu.kt
++++ b/app/src/main/java/com/droiddeck/launcher/ui/FrameGenMenu.kt
+@@ -62,7 +62,7 @@ internal fun FrameGenMenu(
+     val colors = MaterialTheme.colorScheme
+     val context = LocalContext.current
+     var pacerEnabled by remember { mutableStateOf(FrameGen.pacerEnabled(context)) }
+-    val engines = listOf(FrameGen.ENGINE_LSFG to "LSFG", FrameGen.ENGINE_DDFG to "DDFG", FrameGen.ENGINE_ZEROFG to "ZeroFG")
++    val engines = listOf(FrameGen.ENGINE_DDFG to "DDFG", FrameGen.ENGINE_ZEROFG to "ZeroFG")
+ 
+     if (legacyButtons) {
+         val context = LocalContext.current
+@@ -70,8 +70,6 @@ internal fun FrameGenMenu(
+             add(FrameGen.Mode.OFF.copy(multiplier = mode.multiplier))
+             (2..4).forEach { add(FrameGen.Mode(FrameGen.ENGINE_DDFG, it)) }
+             (2..4).forEach { add(FrameGen.Mode(FrameGen.ENGINE_ZEROFG, it)) }
+-            (2..4).forEach { add(FrameGen.Mode(FrameGen.ENGINE_LSFG, it)) }
+-            FrameGen.ADAPTIVE_TARGETS.forEach { add(FrameGen.Mode(FrameGen.ENGINE_LSFG, target = it)) }
+         }
+         Column(Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 8.dp)) {
+             options.forEachIndexed { index, option ->
+diff --git a/app/src/main/java/com/droiddeck/launcher/ui/FrontEndContent.kt b/app/src/main/java/com/droiddeck/launcher/ui/FrontEndContent.kt
+index 0b764a7..9b52033 100644
+--- a/app/src/main/java/com/droiddeck/launcher/ui/FrontEndContent.kt
++++ b/app/src/main/java/com/droiddeck/launcher/ui/FrontEndContent.kt
+@@ -302,7 +302,7 @@ private fun Content(
+         return
+     }
+     if (selected == "desktop") {
+-        DesktopPage(s, a, modifier, onSelect)
++        DesktopPage(s, a, modifier)
+         return
+     }
+     if (selected == NavTabs.MORE) {
+diff --git a/app/src/main/java/com/droiddeck/launcher/ui/FrontEndScreen.kt b/app/src/main/java/com/droiddeck/launcher/ui/FrontEndScreen.kt
+index b726a66..3065aa5 100644
+--- a/app/src/main/java/com/droiddeck/launcher/ui/FrontEndScreen.kt
++++ b/app/src/main/java/com/droiddeck/launcher/ui/FrontEndScreen.kt
+@@ -234,6 +234,7 @@ class FrontEndActions(
+     val onEpicLauncher: () -> Unit = {},
+     val onUninstallEpicLauncher: () -> Unit = {},
+     val onDesktop: () -> Unit,
++    val onPortProton: () -> Unit = {},
+     val onEmulator: (Library.Emulator) -> Unit,
+     val onFlatpakApp: (String, String) -> Unit = { _, _ -> },
+     val onUserApp: (com.droiddeck.launcher.runtime.UserApps.App) -> Unit = {},
+@@ -250,6 +251,8 @@ class FrontEndActions(
+     val onInstallPackage: (String) -> Unit,
+     val onRemovePackage: (String) -> Unit,
+     val onRuntime: () -> Unit,
++    val onRestoreRuntime: () -> Unit = {},
++    val onPortProtonData: (themes: Boolean, importing: Boolean) -> Unit = { _, _ -> },
+     val onVkBridge: (Boolean) -> Unit = {},
+     val onVenus: (Boolean) -> Unit = {},
+     val onVkBridgeSafe: (Boolean) -> Unit = {},
+@@ -511,7 +514,7 @@ private val SETTINGS_NAV = SettingsSection.entries.map { "settings:${it.key}" }.
+ @Composable
+ private fun FrontEndScreenBody(s: FrontEndState, a: FrontEndActions, page: (@Composable () -> Unit)?, frontFocus: FrontFocus) {
+     var selected by rememberSaveable {
+-        mutableStateOf(if (s.shortcutPicker) "games" else if (NavTabs.place(s, "steam") == TabPlace.HIDDEN) navigationKeys(s).first { it != "components" } else "steam")
++        mutableStateOf(if (s.shortcutPicker) "games" else "desktop")
+     }
+     LaunchedEffect(s.shortcutPicker) { if (s.shortcutPicker) selected = "games" }
+     LaunchedEffect(s.navigate) {
+@@ -523,8 +526,7 @@ private fun FrontEndScreenBody(s: FrontEndState, a: FrontEndActions, page: (@Com
+             com.droiddeck.launcher.sync.SyncthingService.NAV -> com.droiddeck.launcher.sync.Syncthing.requestOpen()
+             "setup:integration" -> { SetupTabs.openOverview = true; selected = "setup" }
+             in SETTINGS_NAV -> { SetupTabs.openSection = SettingsSection.of(target.removePrefix("settings:")) ?: SettingsSection.OVERVIEW; selected = "setup" }
+-            com.droiddeck.launcher.core.AppUiPrefs.HOME_PAGE_APPS -> {
+-                // Home lands on the apps page itself, so a page open over the rail (Components, Performance) closes first.
++            "desktop", com.droiddeck.launcher.core.AppUiPrefs.HOME_PAGE_APPS -> {
+                 if (s.pageKey != null) a.onPageBack()
+                 Hops.origin = null
+                 Hops.restore = null
+diff --git a/app/src/main/java/com/droiddeck/launcher/ui/FrontEndSetup.kt b/app/src/main/java/com/droiddeck/launcher/ui/FrontEndSetup.kt
+index e559261..9fb7052 100644
+--- a/app/src/main/java/com/droiddeck/launcher/ui/FrontEndSetup.kt
++++ b/app/src/main/java/com/droiddeck/launcher/ui/FrontEndSetup.kt
+@@ -82,12 +82,10 @@ import androidx.compose.ui.layout.boundsInRoot
+ import androidx.compose.ui.layout.onGloballyPositioned
+ import com.droiddeck.launcher.core.AppLanguage
+ import com.droiddeck.launcher.core.DeviceSupport
+-import com.droiddeck.launcher.core.DownloadSource
+ import com.droiddeck.launcher.core.PhantomProcessLimit
+ import com.droiddeck.launcher.core.PhantomProcessStatus
+ import com.droiddeck.launcher.session.FullscreenMode
+ import com.droiddeck.launcher.session.SessionPrefs
+-import com.droiddeck.launcher.stores.download.StoreDownloadTier
+ import com.droiddeck.launcher.R
+ 
+ 
+@@ -96,7 +94,6 @@ internal enum class CheckState { OK, WARN, BUSY }
+ private val OVERVIEW_TAB = SettingsSection.OVERVIEW.ordinal
+ private val PERFORMANCE_TAB = SettingsSection.PERFORMANCE.ordinal
+ private val CONTROLLER_TAB = SettingsSection.CONTROLLER.ordinal
+-private val GLASSES_TAB = SettingsSection.GLASSES.ordinal
+ private val LAUNCHER_TAB = SettingsSection.LAUNCHER.ordinal
+ private val DEVELOPER_TAB = SettingsSection.DEVELOPER.ordinal
+ 
+@@ -200,23 +197,7 @@ internal fun SetupPanel(
+     val gpuOk = gpu.support == com.droiddeck.launcher.gpu.GpuInfo.Support.TESTED || s.vkBridge
+     val gpuName = remember { DeviceSupport.gpuName(ctx) }
+     val limitBlocks = PhantomProcessLimit.blocksSteam(s.phantomProcessStatus)
+-    val signedIn = s.offlineAccount != null
+     var showLimitDetails by rememberSaveable { mutableStateOf(false) }
+-    var editSgdbKey by remember { mutableStateOf(false) }
+-    var editDownloadPrefix by remember { mutableStateOf(false) }
+-    var editDownloadProxy by remember { mutableStateOf(false) }
+-    if (editSgdbKey) SgdbKeyDialog(s.sgdbUserKey, onSave = { a.onSgdbKey(it); editSgdbKey = false }, onDismiss = { editSgdbKey = false })
+-
+-    if (editDownloadPrefix) TextEntryDialog(
+-        stringResource(R.string.setup_download_prefix), s.downloadPrefix,
+-        onDismiss = { editDownloadPrefix = false },
+-        onSave = { a.onDownloadPrefix(it); editDownloadPrefix = false },
+-    )
+-    if (editDownloadProxy) TextEntryDialog(
+-        stringResource(R.string.setup_download_proxy), s.downloadProxy,
+-        onDismiss = { editDownloadProxy = false },
+-        onSave = { a.onDownloadProxy(it); editDownloadProxy = false },
+-    )
+     val tabs = SettingsSection.entries.map { stringResource(it.title) }
+     val launcherTabLayout = rememberLauncherTabLayout()
+     val orientation = androidx.compose.ui.platform.LocalConfiguration.current.orientation
+@@ -251,7 +232,7 @@ internal fun SetupPanel(
+         }
+     }
+     val runtimeOk = s.ready && !s.busy && !s.removalPending
+-    val checks = listOf(gpuOk, runtimeOk, !limitBlocks, signedIn)
++    val checks = listOf(gpuOk, runtimeOk, !limitBlocks)
+     val passing = checks.count { it }
+     var showChecks by rememberSaveable { mutableStateOf(s.vkBridge) }
+     Rise(0, Modifier.fillMaxSize()) {
+@@ -284,7 +265,6 @@ internal fun SetupPanel(
+                 else if (history) SettingsSearchHistoryList(onPick = { fromHistory = true; query = it }) { SettingsSearchHistory.clear(ctx) }
+                 else when (tab) {
+                     OVERVIEW_TAB -> {
+-                        OnboardingCard(limitBlocks, a.onShowPhantomGate)
+                         // Setup's "Safe mode" row, under the GPU row while the bridge is on and can be used here.
+                         val bridgeModeRow = !s.adreno && s.vkBridge && com.droiddeck.launcher.core.DeviceSupport.bridgeUsable()
+                         val gpuCheck: @Composable (Boolean) -> Unit = { divider ->
+@@ -408,21 +388,7 @@ internal fun SetupPanel(
+                             }
+                             if (divider && showLimitDetails) Box(Modifier.fillMaxWidth().height(1.dp).background(pal.line))
+                         }
+-                        val accountCheck: @Composable (Boolean) -> Unit = { divider ->
+-                            CheckRow(
+-                                if (signedIn) CheckState.OK else CheckState.WARN,
+-                                stringResource(R.string.setup_account),
+-                                s.offlineAccount?.let {
+-                                    when {
+-                                        it.isEmpty() -> stringResource(if (s.offlineManually) R.string.setup_signed_in_offline_unnamed else R.string.setup_signed_in_unnamed)
+-                                        s.offlineManually -> stringResource(R.string.setup_signed_in_offline, it)
+-                                        else -> stringResource(R.string.setup_signed_in, it)
+-                                    }
+-                                } ?: stringResource(R.string.setup_sign_in),
+-                                divider = divider,
+-                            )
+-                        }
+-                        val all = listOf(gpuCheck, runtimeCheck, limitCheck, accountCheck)
++                        val all = listOf(gpuCheck, runtimeCheck, limitCheck)
+                         ReadinessCard(
+                             passing, checks.size,
+                             listOfNotNull(
+@@ -430,7 +396,6 @@ internal fun SetupPanel(
+                                 s.installed?.let { stringResource(R.string.setup_ready_runtime, it) },
+                                 stringResource(R.string.setup_ready_limit_off)
+                                     .takeIf { !limitBlocks && s.phantomProcessStatus != PhantomProcessStatus.UNCOUNTED },
+-                                s.offlineAccount?.takeIf { it.isNotEmpty() }?.let { stringResource(R.string.setup_ready_signed_in, it) },
+                             ).joinToString(" · "),
+                             open = showChecks, onDetails = { showChecks = !showChecks },
+                         ) {
+@@ -446,8 +411,22 @@ internal fun SetupPanel(
+                                 }
+                             }
+                         }
+-                        SettingsGroup(stringResource(R.string.setup_runtime)) { runtimeCheck(false) }
+-                        SteamIntegrationGroup(s.integration, s.integrationFocus, a.onIntegration, a.onIntegrationAppInfo, a.onIntegrationLocation, collapsible = true)
++                        SettingsGroup(stringResource(R.string.setup_runtime)) {
++                            runtimeCheck(false)
++                            SecondaryButton(stringResource(R.string.ppqt_restore_runtime), compact = true,
++                                enabled = s.available != null && !s.busy && !s.runtimeActionsBlocked && !s.sessionRunning,
++                                onClick = a.onRestoreRuntime)
++                        }
++                        SettingsGroup(stringResource(R.string.ppqt_data_title)) {
++                            val canTransfer = s.installed != null && !s.busy && !s.runtimeActionsBlocked && !s.sessionRunning
++                            for (themes in listOf(true, false)) {
++                                val name = stringResource(if (themes) R.string.ppqt_data_themes else R.string.ppqt_data_custom)
++                                SecondaryButton(stringResource(R.string.ppqt_data_export, name), compact = true,
++                                    enabled = canTransfer, onClick = { a.onPortProtonData(themes, false) })
++                                SecondaryButton(stringResource(R.string.ppqt_data_import, name), compact = true,
++                                    enabled = canTransfer, onClick = { a.onPortProtonData(themes, true) })
++                            }
++                        }
+                     }
+                     PERFORMANCE_TAB -> {
+                         a.performancePanel { MemoryGroup(s, a, host, onPairWirelessDebugging) }
+@@ -523,8 +502,6 @@ internal fun SetupPanel(
+                                 )
+                                 ToggleRow(host, "launcher-animations", stringResource(R.string.setup_animations), null,
+                                     s.animationsEnabled, onChange = a.onAnimationsEnabled)
+-                                ToggleRow(host, "low-storage-warning", stringResource(R.string.setup_low_storage_warning), stringResource(R.string.setup_low_storage_warning_hint),
+-                                    s.lowStorageWarning, onChange = a.onLowStorageWarning)
+                                 val railContext = androidx.compose.ui.platform.LocalContext.current
+                                 remember { RailLabels.load(railContext) }
+                                 ToggleRow(host, "rail-labels", stringResource(R.string.setup_rail_labels), stringResource(R.string.setup_rail_labels_hint), RailLabels.shown) { RailLabels.set(railContext, it) }
+@@ -669,55 +646,11 @@ internal fun SetupPanel(
+                                 }
+                             }
+                         }
+-                        val art: @Composable () -> Unit = {
+-                            SettingsGroup(stringResource(R.string.setup_group_art)) {
+-                                ToggleRow(host, "added-art", stringResource(R.string.mode_added_art), stringResource(R.string.mode_added_art_hint), s.addedGamesArt) { a.onAddedGamesArt(it) }
+-                                ActionRow(
+-                                    stringResource(R.string.mode_sgdb_key), if (s.sgdbUserKey) stringResource(R.string.mode_sgdb_key_yours) else null,
+-                                    stringResource(R.string.mode_sgdb_edit), onClick = { editSgdbKey = true },
+-                                )
+-                            }
+-                        }
+-                        val download: @Composable () -> Unit = {
+-                            SettingsGroup(stringResource(R.string.setup_group_download)) {
+-                                ChoiceRow(
+-                                    host, "download-source", stringResource(R.string.setup_download_source), null,
+-                                    listOf(
+-                                        DownloadSource.MODE_AUTO to stringResource(R.string.setup_download_source_auto),
+-                                        DownloadSource.MODE_DIRECT to stringResource(R.string.setup_download_source_direct),
+-                                        DownloadSource.MODE_MIRROR to stringResource(R.string.setup_download_source_mirror),
+-                                        DownloadSource.MODE_CUSTOM to stringResource(R.string.setup_download_source_custom),
+-                                    ),
+-                                    s.downloadSource, onPick = a.onDownloadSource,
+-                                )
+-                                if (s.downloadSource == DownloadSource.MODE_MIRROR) {
+-                                    ChoiceRow(
+-                                        host, "download-mirror", stringResource(R.string.setup_download_mirror), null,
+-                                        DownloadSource.MIRRORS.map { it.host to it.host },
+-                                        s.downloadMirror, onPick = a.onDownloadMirror,
+-                                    )
+-                                }
+-                                if (s.downloadSource == DownloadSource.MODE_CUSTOM) {
+-                                    ActionRow(
+-                                        stringResource(R.string.setup_download_prefix),
+-                                        s.downloadPrefix.takeIf { it.isNotEmpty() },
+-                                        stringResource(R.string.mode_sgdb_edit),
+-                                        onClick = { editDownloadPrefix = true },
+-                                    )
+-                                }
+-                                ActionRow(
+-                                    stringResource(R.string.setup_download_proxy),
+-                                    s.downloadProxy.takeIf { it.isNotEmpty() },
+-                                    stringResource(R.string.mode_sgdb_edit),
+-                                    onClick = { editDownloadProxy = true },
+-                                )
+-                            }
+-                        }
+                         BoxWithConstraints(Modifier.fillMaxWidth()) {
+                             if (maxWidth >= 840.dp && !LocalNarrowPane.current) Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top) {
+                                 Column(Modifier.weight(1f)) { device() }
+-                                Column(Modifier.weight(1f)) { look(); art(); download() }
+-                            } else Column { device(); look(); art(); download() }
++                                Column(Modifier.weight(1f)) { look() }
++                            } else Column { device(); look() }
+                         }
+                     }
+                     DEVELOPER_TAB -> {
+@@ -819,7 +752,6 @@ internal fun SetupPanel(
+                                 stringResource(R.string.setup_reset_settings_button), a.onResetSettings, sideBySide = true)
+                         }
+                     }
+-                    GLASSES_TAB -> GlassesSetupPanel()
+                 }
+             }
+         }
+@@ -1374,7 +1306,7 @@ private fun LanguageRow(host: MenuHost, chosen: String, onPick: (String) -> Unit
+     val context = androidx.compose.ui.platform.LocalContext.current
+     val systemName = AppLanguage.displayName(AppLanguage.system(context))
+     val systemLabel = stringResource(R.string.setup_language_system, systemName)
+-    SettingsRow(stringResource(R.string.setup_language), stringResource(R.string.setup_language_hint)) {
++    SettingsRow(stringResource(R.string.setup_language), stringResource(R.string.ppqt_language_hint)) {
+         Box {
+             ValueChip(if (chosen == AppLanguage.SYSTEM) stringResource(R.string.setup_language_system_short) else AppLanguage.nativeName(chosen),
+                 host.open == "language") { host.open = if (host.open == "language") null else "language" }
+diff --git a/app/src/main/java/com/droiddeck/launcher/ui/InputSettingsPage.kt b/app/src/main/java/com/droiddeck/launcher/ui/InputSettingsPage.kt
+index 855de9b..9671630 100644
+--- a/app/src/main/java/com/droiddeck/launcher/ui/InputSettingsPage.kt
++++ b/app/src/main/java/com/droiddeck/launcher/ui/InputSettingsPage.kt
+@@ -220,25 +220,8 @@ private fun InputSettingsContent(onBack: () -> Unit, onChanged: () -> Unit, embe
+                     SettingsGroup(stringResource(R.string.input_profiles)) {
+                         for (p in library.profiles) {
+                             val pinned = library.games.values.count { it.profile == p.id }
+-                            val inGame = library.activeId(false) == p.id
+-                            val inDesktop = library.activeId(true) == p.id
+-                            val uses = listOfNotNull(when {
+-                                inGame && inDesktop -> stringResource(R.string.flow_in_use_both)
+-                                inGame -> stringResource(R.string.flow_in_use_game)
+-                                inDesktop -> stringResource(R.string.flow_in_use_desktop)
+-                                else -> null
+-                            }, when {
+-                                p.id == library.steam && p.id == library.desktop -> stringResource(R.string.input_default_both)
+-                                p.id == library.steam -> stringResource(R.string.input_default_game)
+-                                p.id == library.desktop -> stringResource(R.string.input_default_desktop)
+-                                else -> null
+-                            }, if (pinned > 0) stringResource(R.string.flow_used_games, pinned) else null)
+-                            InputNavigationRow(profileLabel(context, p), uses.joinToString(" · ").ifEmpty { null }, Modifier.testTag("input-profile-${p.id}")) { profileId = p.id; go(InputPage.PROFILE) }
+-                        }
+-                        for (desktop in listOf(true, false)) {
+-                            val selection = library.selection(desktop)
+-                            if (selection.profile != InputProfiles.AUTO || library.mixed(desktop)) InputHint(stringResource(R.string.flow_mode_override_hint,
+-                                stringResource(if (desktop) R.string.input_desktop_mode else R.string.input_game_mode)))
++                            val usage = if (pinned > 0) stringResource(R.string.flow_used_games, pinned) else null
++                            InputNavigationRow(profileLabel(context, p), usage, Modifier.testTag("input-profile-${p.id}")) { profileId = p.id; go(InputPage.PROFILE) }
+                         }
+                         PadTextButton(onClick = { newProfile(false) }, modifier = Modifier.padding(8.dp)) { Text(stringResource(R.string.input_new_profile)) }
+                     }
+@@ -281,30 +264,6 @@ private fun InputSettingsContent(onBack: () -> Unit, onChanged: () -> Unit, embe
+                     }
+                 }
+                 InputPage.PROFILE -> {
+-                    val uses = when {
+-                        library.steam == profileId && library.desktop == profileId -> "both"
+-                        library.steam == profileId -> "game"
+-                        library.desktop == profileId -> "desktop"
+-                        else -> "none"
+-                    }
+-                    fun applyDefault(l: InputLibrary, pick: String) =
+-                        l.copy(steam = if (pick == "game" || pick == "both") profileId else if (l.steam == profileId) InputProfile.GAME else l.steam,
+-                            desktop = if (pick == "desktop" || pick == "both") profileId else if (l.desktop == profileId) InputProfile.DESKTOP else l.desktop)
+-                    fun usesIn(l: InputLibrary) = when {
+-                        l.steam == profileId && l.desktop == profileId -> "both"
+-                        l.steam == profileId -> "game"
+-                        l.desktop == profileId -> "desktop"
+-                        else -> "none"
+-                    }
+-                    // A built-in profile is the fallback for its own mode, so it can't give that mode up.
+-                    val defaults = listOf("game" to stringResource(R.string.input_game_mode), "desktop" to stringResource(R.string.input_desktop_mode),
+-                        "both" to stringResource(R.string.flow_both_modes), "none" to stringResource(R.string.flow_no_mode))
+-                        .filter { (pick, _) -> pick == uses || usesIn(applyDefault(library, pick)) == pick }
+-                    SettingsGroup(stringResource(R.string.flow_default_for)) {
+-                        ChoiceRow(host, "profile-default", stringResource(R.string.flow_default_for), null, defaults, uses) { pick ->
+-                            update { applyDefault(it, pick) }
+-                        }
+-                    }
+                     SettingsGroup(stringResource(R.string.input_profile_controls)) {
+                         InputNavigationRow(stringResource(R.string.flow_buttons), stringResource(R.string.input_physical_hint),
+                             Modifier.testTag("input-part-physical")) { role = InputRole.PHYSICAL; go(InputPage.BUTTONS) }
+diff --git a/app/src/main/java/com/droiddeck/launcher/ui/NavTabs.kt b/app/src/main/java/com/droiddeck/launcher/ui/NavTabs.kt
+index 8dec39a..cf3e9d4 100644
+--- a/app/src/main/java/com/droiddeck/launcher/ui/NavTabs.kt
++++ b/app/src/main/java/com/droiddeck/launcher/ui/NavTabs.kt
+@@ -4,7 +4,6 @@ import android.content.Context
+ import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.setValue
+-import com.droiddeck.launcher.agent.AgentHost
+ import com.droiddeck.launcher.session.SessionPrefs
+ 
+ internal enum class TabPlace { BAR, MORE, HIDDEN }
+@@ -94,8 +93,9 @@ internal object NavTabs {
+     }
+ 
+     fun available(s: FrontEndState, key: String): Boolean = when (key) {
+-        "agent" -> AgentHost.available
+-        else -> true
++        "desktop", "android-apps", "setup" -> true
++        "games" -> s.shortcutPicker
++        else -> false
+     }
+ 
+     // Apps only has content when DroidDeck is the home app, so it follows that state on each change and
+@@ -109,17 +109,13 @@ internal object NavTabs {
+ 
+     fun hideable(key: String) = key != "setup"
+ 
+-    fun place(s: FrontEndState, key: String): TabPlace = when {
+-        key in hidden -> TabPlace.HIDDEN
+-        key in shelved -> TabPlace.MORE
+-        else -> TabPlace.BAR
+-    }
++    fun place(s: FrontEndState, key: String): TabPlace = if (available(s, key)) TabPlace.BAR else TabPlace.HIDDEN
+ 
+     fun listed(s: FrontEndState) = order.filter { available(s, it) }
+ 
+-    fun more(s: FrontEndState) = listed(s).filter { place(s, it) == TabPlace.MORE }
++    fun more(s: FrontEndState): List<String> = emptyList()
+ 
+-    fun bar(s: FrontEndState): List<String> = listed(s).filter { place(s, it) == TabPlace.BAR } + MORE
++    fun bar(s: FrontEndState): List<String> = listed(s)
+ 
+     fun setHidden(context: Context, key: String, hide: Boolean) {
+         hidden = if (hide && hideable(key)) hidden + key else hidden - key
+diff --git a/app/src/main/java/com/droiddeck/launcher/ui/PerformanceDialog.kt b/app/src/main/java/com/droiddeck/launcher/ui/PerformanceDialog.kt
+index af23898..147652d 100644
+--- a/app/src/main/java/com/droiddeck/launcher/ui/PerformanceDialog.kt
++++ b/app/src/main/java/com/droiddeck/launcher/ui/PerformanceDialog.kt
+@@ -124,23 +124,6 @@ fun PerformancePage(
+             )
+             ShaderPrecompRows(host, games)
+         }
+-        SettingsGroup(stringResource(R.string.perf_steam_ui)) {
+-            val choices = listOf(
+-                SessionPrefs.STEAM_UI_AUTO to stringResource(R.string.common_auto),
+-                SessionPrefs.STEAM_UI_ON to stringResource(R.string.app_fex_on),
+-                SessionPrefs.STEAM_UI_OFF to stringResource(R.string.app_fex_off),
+-            )
+-            ChoiceRow(
+-                host, "steam-ui-lite", stringResource(R.string.perf_steam_ui_lite), stringResource(R.string.perf_steam_ui_lite_hint),
+-                choices, steamUiLite, onPick = onSteamUiLite, sideBySide = true,
+-            )
+-            ChoiceRow(
+-                host, "steam-download-pause", stringResource(R.string.perf_steam_download_pause),
+-                stringResource(R.string.perf_steam_download_pause_hint),
+-                choices, steamDownloadPause, onPick = onSteamDownloadPause, sideBySide = true,
+-            )
+-        }
+-        memory()
+         if (embedded) SettingsGroup(stringResource(R.string.setup_performance_advanced)) {
+             ActionRow(
+                 stringResource(R.string.setup_performance_compatibility), stringResource(R.string.setup_performance_compatibility_hint),
+diff --git a/app/src/main/java/com/droiddeck/launcher/ui/PhysicalShortcutsDialog.kt b/app/src/main/java/com/droiddeck/launcher/ui/PhysicalShortcutsDialog.kt
+index 243b1a0..b389305 100644
+--- a/app/src/main/java/com/droiddeck/launcher/ui/PhysicalShortcutsDialog.kt
++++ b/app/src/main/java/com/droiddeck/launcher/ui/PhysicalShortcutsDialog.kt
+@@ -47,7 +47,7 @@ internal fun PhysicalShortcutRows(
+     var bindings by remember { mutableStateOf(PhysicalShortcuts.read(context)) }
+     var editing by remember { mutableStateOf<PhysicalShortcuts.Action?>(null) }
+     Column {
+-        for (action in PhysicalShortcuts.Action.entries) {
++        for (action in listOf(PhysicalShortcuts.Action.DROIDDECK)) {
+             val assigned = bindings.filter { it.action == action }
+             val inverted = SessionPrefs.backActionsInverted(context)
+             val default = stringResource(when (action) {
+diff --git a/app/src/main/java/com/droiddeck/launcher/ui/SessionDrawerPage.kt b/app/src/main/java/com/droiddeck/launcher/ui/SessionDrawerPage.kt
+index fbadda5..bd60052 100644
+--- a/app/src/main/java/com/droiddeck/launcher/ui/SessionDrawerPage.kt
++++ b/app/src/main/java/com/droiddeck/launcher/ui/SessionDrawerPage.kt
+@@ -83,6 +83,7 @@ internal fun offeredDrawerPages(
+     hasAchievements: Boolean = false, hasAgent: Boolean = com.droiddeck.launcher.agent.AgentTab.shown,
+ ): List<SessionDrawerPage> =
+     DrawerPages.order.filter {
++        it != SessionDrawerPage.VR && it != SessionDrawerPage.GAMES &&
+         (hasAchievements || it != SessionDrawerPage.ACHIEVEMENTS) &&
+             (hasAgent || it != SessionDrawerPage.AGENT)
+     }
+diff --git a/app/src/main/java/com/droiddeck/launcher/ui/SettingsIndex.kt b/app/src/main/java/com/droiddeck/launcher/ui/SettingsIndex.kt
+index 80d02f1..f112f02 100644
+--- a/app/src/main/java/com/droiddeck/launcher/ui/SettingsIndex.kt
++++ b/app/src/main/java/com/droiddeck/launcher/ui/SettingsIndex.kt
+@@ -10,7 +10,6 @@ internal enum class SettingsSection(val key: String, @StringRes val title: Int)
+     OVERVIEW("overview", R.string.setup_tab_overview),
+     PERFORMANCE("performance", R.string.setup_tab_performance),
+     CONTROLLER("controller", R.string.setup_tab_controller),
+-    GLASSES("glasses", R.string.setup_tab_glasses),
+     LAUNCHER("launcher", R.string.setup_tab_launcher),
+     DEVELOPER("developer", R.string.setup_tab_diagnostics);
+ 
+@@ -67,7 +66,6 @@ internal object SettingsIndex {
+     val entries: List<SettingsEntry> = listOf(
+         s(SettingsSection.OVERVIEW, R.string.setup_runtime, "ubuntu", "linux", "repair", "update"),
+         s(SettingsSection.OVERVIEW, R.string.setup_limit, "phantom", "process", "killed", "background"),
+-        s(SettingsSection.OVERVIEW, R.string.setup_account, "steam", "login", "sign in"),
+ 
+         s(SettingsSection.PERFORMANCE, R.string.perf_override, "steam client cores", "cpu"),
+         s(SettingsSection.PERFORMANCE, R.string.perf_game_cores, "cpu", "pin", "cores", "affinity"),
+@@ -77,8 +75,6 @@ internal object SettingsIndex {
+         s(SettingsSection.PERFORMANCE, R.string.perf_noglerror),
+         s(SettingsSection.PERFORMANCE, R.string.perf_gsrealtime, "gamescope"),
+         s(SettingsSection.PERFORMANCE, R.string.perf_gpuclock, "gpu", "clock", "max"),
+-        s(SettingsSection.PERFORMANCE, R.string.perf_steam_ui_lite, "blur", "animations", "big picture", "slow", "mali"),
+-        s(SettingsSection.PERFORMANCE, R.string.perf_steam_download_pause, "downloads", "big picture", "slow", "lag"),
+         s(SettingsSection.PERFORMANCE, R.string.shader_prep_title, "shader", "precompile", "pre-compile", "fossilize", "cache", "stutter"),
+         s(SettingsSection.PERFORMANCE, R.string.setup_clear_cached, "memory", "ram", "crash", "sleep", "killed"),
+         s(SettingsSection.PERFORMANCE, R.string.setup_bg_limit, "memory", "ram", "background apps"),
+@@ -98,7 +94,6 @@ internal object SettingsIndex {
+         SettingsEntry(SettingsPlace.TAB, R.string.rail_sync, tab = "sync", words = listOf("syncthing", "saves")),
+         SettingsEntry(SettingsPlace.TAB, R.string.rail_decky, tab = "decky", words = listOf("plugins", "plugin store", "homebrew", "loader")),
+         SettingsEntry(SettingsPlace.TAB, R.string.rail_boot_movies, tab = "boot-movies", words = listOf("startup movie", "boot video", "animation", "steamdeckrepo")),
+-        s(SettingsSection.GLASSES, R.string.setup_tab_glasses, "xreal", "viture", "vr", "ar"),
+ 
+         s(SettingsSection.LAUNCHER, R.string.setup_theme, "color", "dark"),
+         s(SettingsSection.LAUNCHER, R.string.setup_launcher_tab_layout, "dropdown", "tabs", "portrait", "landscape"),
+@@ -111,8 +106,6 @@ internal object SettingsIndex {
+         s(SettingsSection.LAUNCHER, R.string.setup_animations),
+         s(SettingsSection.LAUNCHER, R.string.setup_rail_labels, "sidebar"),
+         s(SettingsSection.LAUNCHER, R.string.setup_language, "translate"),
+-        SettingsEntry(SettingsPlace.TAB, R.string.setup_stores_speed, tab = "downloads", words = listOf("download", "speed", "bandwidth", "slow")),
+-        SettingsEntry(SettingsPlace.TAB, R.string.stores_parallel, tab = "downloads", words = listOf("download", "parallel", "queue", "at once")),
+         SettingsEntry(SettingsPlace.TAB, R.string.setup_group_tabs, tab = NavTabs.MORE, words = listOf("tabs", "hide", "reorder", "agent", "stores", "edit tabs")),
+         s(SettingsSection.LAUNCHER, R.string.setup_home, "home screen", "launcher"),
+         s(SettingsSection.LAUNCHER, R.string.setup_launcher_orientation, "rotate", "portrait"),
+@@ -122,10 +115,6 @@ internal object SettingsIndex {
+         s(SettingsSection.LAUNCHER, R.string.setup_page_swipe, "gesture"),
+         s(SettingsSection.LAUNCHER, R.string.setup_controller_haptics, "vibration", "rumble"),
+         s(SettingsSection.LAUNCHER, R.string.setup_dual_screen_launcher, "thor", "second screen", "bottom screen"),
+-        s(SettingsSection.LAUNCHER, R.string.setup_low_storage_warning),
+-        s(SettingsSection.LAUNCHER, R.string.mode_sgdb_key, "artwork", "steamgriddb"),
+-        s(SettingsSection.LAUNCHER, R.string.setup_download_source, "mirror", "china"),
+-        s(SettingsSection.LAUNCHER, R.string.setup_download_proxy),
+ 
+         s(SettingsSection.DEVELOPER, R.string.setup_latest_logs, "logs", "log", "bug", "report", "crash", "zip"),
+         s(SettingsSection.DEVELOPER, R.string.setup_logs, "logs"),
+@@ -157,7 +146,6 @@ internal object SettingsIndex {
+         sh(R.string.mode_tab_steam, R.string.setup_offline, "offline", "steam"),
+         sh(R.string.mode_audio, R.string.mode_mic, "microphone", "voice"),
+         sh(R.string.mode_session, R.string.mode_suspend, "sleep", "background"),
+-        sh(R.string.stores_tab_library, R.string.stores_tab_library, "second library", "sd card", "steam library"),
+     )
+ 
+     fun search(context: Context, query: String, frost: Boolean = false): List<SettingsEntry> =
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml b/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+index 8ae0e29..cc2e829 100644
+--- a/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+@@ -1,5 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@mipmap/ic_launcher_background" />
+-    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
++    <background android:drawable="@drawable/portprotonqt_launcher_background" />
++    <foreground android:drawable="@drawable/portprotonqt_launcher_foreground" />
++    <monochrome android:drawable="@drawable/portprotonqt_launcher_foreground" />
+ </adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_launcher_light.xml b/app/src/main/res/mipmap-anydpi-v26/ic_launcher_light.xml
+index 275b9df..cc2e829 100644
+--- a/app/src/main/res/mipmap-anydpi-v26/ic_launcher_light.xml
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_launcher_light.xml
+@@ -1,5 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@mipmap/ic_launcher_background_light" />
+-    <foreground android:drawable="@mipmap/ic_launcher_foreground_light" />
++    <background android:drawable="@drawable/portprotonqt_launcher_background" />
++    <foreground android:drawable="@drawable/portprotonqt_launcher_foreground" />
++    <monochrome android:drawable="@drawable/portprotonqt_launcher_foreground" />
+ </adaptive-icon>
+diff --git a/tools/build_local.sh b/tools/build_local.sh
+index bd9859d..9fa99b0 100644
+--- a/tools/build_local.sh
++++ b/tools/build_local.sh
+@@ -498,22 +498,7 @@ fi
+ 
+ cd "${repo_root}"
+ [[ "${ci_components}" == 1 ]] || python3 tools/quest/build-driver.py "${NDK}"
+-xbox_out="${linuxfs_dir}/usr/local/lib/droiddeck-xbox"
+-xbox_key=$(inputs_hash "native-arm64-ubuntu24.04" tools/xbox)
+-if [[ "${ci_components}" == 1 ]] && fetch_ci_xbox; then
+-    echo "xbox: reused main CI run ${ci_run}"
+-elif ! restore_step xbox "${xbox_key}" "${xbox_out}"; then
+-    bash tools/xbox/build-local.sh
+-    save_step xbox "${xbox_key}" "${xbox_out}"
+-fi
+-
+ if [[ "${ci_components}" != 1 ]]; then
+-    comet_out="${linuxfs_dir}/usr/local/lib/droiddeck-comet"
+-    comet_key=$(inputs_hash "${image_id}" tools/comet)
+-    if ! restore_step comet "${comet_key}" "${comet_out}"; then
+-        DROIDDECK_BUILD_IMAGE="${image_name}" bash tools/comet/build-local.sh
+-        save_step comet "${comet_key}" "${comet_out}"
+-    fi
+     # The NPU library is pinned by its hash (tools/lsfg-npu/release.env), so the image does not change it.
+     lsfg_npu_out="${repo_root}/app/build/prepared-assets/lsfg-npu"
+     lsfg_npu_key=$(inputs_hash "clang-18" tools/lsfg-npu tools/components/recipes/lsfg-npu.sh)
+@@ -549,11 +534,19 @@ if [[ "${DROIDDECK_SKIP_RUST:-0}" != 1 ]]; then
+         save_step epic "${epic_key}" "${epic_out}"
+     fi
+ fi
++# Prepared components from upstream CI may still contain optional stores.
++rm -rf -- "${linuxfs_dir}/usr/local/lib/"droiddeck-{xbox,comet,ubisoft,rockstar,epic}
++if [[ ! -f "${linuxfs_dir}/usr/local/lib/droiddeck-dirt/ws2_32.dll" ]]; then
++    python3 tools/components/prepare.py dirt-ws2
++fi
+ python3 tools/powervr/fetch.py
+ bash tools/packs/build.sh app/build/packs
+ mkdir -p "${cache_dir}/ime"
+ python3 "${repo_root}/tools/ime/prepare.py" --packages "${cache_dir}/ime" --download --output "${linuxfs_dir}"
+ python3 tools/release/runtime_inputs.py record
++if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
++    printf "runtime-prepared=true\n" >> "$GITHUB_OUTPUT"
++fi
+ ./gradlew "${gradle_task}" --console=plain -PndkVersion="${ndk_version}" ${gradle_rust_arg}
+ python3 tools/release/check_session_assets.py "app/build/outputs/apk/${build_variant}/app-${build_variant}.apk"
+ python3 tools/release/runtime_inputs.py apk "app/build/outputs/apk/${build_variant}/app-${build_variant}.apk"
+diff --git a/tools/packs/build.sh b/tools/packs/build.sh
+index 062fbd5..5b23a78 100644
+--- a/tools/packs/build.sh
++++ b/tools/packs/build.sh
+@@ -7,10 +7,6 @@ out=${1:?usage: build.sh <out-dir>}
+ mkdir -p "$out"
+ out=$(cd "$out" && pwd)
+ linuxfs="$repo/app/src/main/assets/linuxfs/usr/local/lib"
+-# shellcheck source=tracking/release.env
+-source "$here/tracking/release.env"
+-# shellcheck source=butler/release.env
+-source "$here/butler/release.env"
+ # shellcheck source=zstd/release.env
+ source "$here/zstd/release.env"
+ 
+@@ -69,40 +65,10 @@ EOF
+     echo "$name $(sha256 "$out/$name.tar.zst") $(wc -c < "$out/$name.tar.zst" | tr -d ' ')"
+ }
+ 
+-mkdir "$work/tracking"
+-fetch "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" \
+-    fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1 "$work/tracking/hand_landmarker.task"
+-fetch "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task" \
+-    59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a "$work/tracking/pose_landmarker_lite.task"
+-cp "$here/tracking/hand_landmarker_lite.task" "$work/tracking/"
+-[ "$(sha256 "$work/tracking/hand_landmarker_lite.task")" = 173c0f47ecee7e935bd4a1e93aa580756b4180c1307c07d709313e82c28672c8 ] || {
+-    echo "checksum mismatch for hand_landmarker_lite.task" >&2; exit 1; }
+-fetch "https://repo1.maven.org/maven2/org/opencv/opencv/${OPENCV_VERSION}/opencv-${OPENCV_VERSION}.aar" \
+-    "$OPENCV_AAR_SHA256" "$work/opencv.aar"
+-fetch "https://dl.google.com/dl/android/maven2/com/google/mediapipe/tasks-core/${MEDIAPIPE_VERSION}/tasks-core-${MEDIAPIPE_VERSION}.aar" \
+-    "$MEDIAPIPE_AAR_SHA256" "$work/tasks-core.aar"
+-unzip -q -j "$work/opencv.aar" jni/arm64-v8a/libopencv_java4.so -d "$work/tracking"
+-unzip -q -j "$work/tasks-core.aar" jni/arm64-v8a/libmediapipe_tasks_jni.so -d "$work/tracking"
+-chmod 0644 "$work/tracking"/*
+-
+ mkdir "$work/proot"
+ install -m755 "$repo/app/src/main/jniLibs/arm64-v8a/libproot.so" "$repo/app/src/main/jniLibs/arm64-v8a/libproot-loader.so" "$work/proot/"
+ pack proot "$work/proot" libproot.so libproot-loader.so
+ pack directaudio "$repo/app/src/main/assets/directaudio" \
+     linux-wine11/version.txt linux-wine11-systhread/version.txt
+-pack tracking "$work/tracking" hand_landmarker.task hand_landmarker_lite.task pose_landmarker_lite.task \
+-    libopencv_java4.so libmediapipe_tasks_jni.so
+-pack xbox "$linuxfs/droiddeck-xbox" version xodus-cli xodus-service
+-pack comet "$linuxfs/droiddeck-comet" version comet
+ pack powervr "$repo/app/src/main/assets/hybris" runtime.tzst version.txt
+-[ ! -f "$linuxfs/droiddeck-ubisoft/droiddeck-upc.exe" ] || pack ubisoft "$linuxfs/droiddeck-ubisoft" droiddeck-upc.exe
+-[ ! -f "$linuxfs/droiddeck-rockstar/Launcher64.exe" ] || pack rockstar "$linuxfs/droiddeck-rockstar" Launcher32.exe Launcher64.exe
+-[ ! -f "$linuxfs/droiddeck-dirt/ws2_32.dll" ] || pack dirt "$linuxfs/droiddeck-dirt" ws2_32.dll
+-[ ! -f "$linuxfs/droiddeck-epic/EpicGamesLauncher.exe" ] || pack epic "$linuxfs/droiddeck-epic" EpicGamesLauncher.exe
+-
+-mkdir "$work/butler"
+-fetch "https://broth.itch.zone/butler/linux-arm64/${BUTLER_VERSION}/archive/default" \
+-    "$BUTLER_ZIP_SHA256" "$work/butler.zip"
+-unzip -q -j "$work/butler.zip" butler 7z.so libc7zip.so -d "$work/butler"
+-printf '%s\n' "$BUTLER_VERSION" > "$work/butler/version"
+-pack butler "$work/butler" version butler 7z.so libc7zip.so
++pack dirt "$linuxfs/droiddeck-dirt" ws2_32.dll
+diff --git a/tools/release/runtime_inputs.py b/tools/release/runtime_inputs.py
+index 50267ae..3b2d53c 100644
+--- a/tools/release/runtime_inputs.py
++++ b/tools/release/runtime_inputs.py
+@@ -22,7 +22,7 @@ PACKED_FILES = {'lib/arm64-v8a/libproot.so': ('proot', 'libproot.so')}
+ # The loader is execve'd, which targetSdk 29+ allows only from the APK's native library directory.
+ PROOT_LOADER = {'lib/arm64-v8a/libproot-loader.so': 'libproot-loader.so'}
+ PACKED_LIBRARIES = ['lib/arm64-v8a/libopencv_java4.so', 'lib/arm64-v8a/libmediapipe_tasks_jni.so']
+-PACK_NAMES = ['proot', 'directaudio', 'tracking', 'xbox', 'comet', 'butler', 'powervr', 'ubisoft', 'rockstar', 'dirt', 'epic']
++PACK_NAMES = ['proot', 'directaudio', 'powervr', 'dirt']
+ SOURCE_PATHS = ['app/build.gradle', 'app/src/main/cpp/fakeinput_steam.cpp', 'app/src/main/assets/pulseaudio.tzst',
+                 'tools/linuxfs', 'tools/proot', 'tools/aaudio-sink', 'tools/directaudio', 'tools/packs',
+                 'tools/gamescope/release.env', 'tools/droiddeck-esync/release.env',
+@@ -133,12 +133,6 @@ def required():
+         paths += [f'assets/linuxfs/usr/local/lib/droiddeck-vr/droiddeck/resources/rendermodels/droiddeck_hand_{side}_xr/droiddeck_hand_{side}_xr.json']
+     paths += ['assets/linuxfs/usr/local/lib/mangoapp/' + name for name in
+               ['mangoapp', 'libfmt.so.10', 'libspdlog.so.1.13', 'libglfw.so.3', 'libtraceevent.so.1', 'libtracefs.so.1']]
+-    paths += ['assets/linuxfs/usr/local/lib/droiddeck-comet/' + name for name in
+-              ['comet', 'GalaxyCommunication.exe', 'update-permissions.exe', 'LICENSE', 'version']]
+-    paths += ['assets/linuxfs/usr/local/lib/droiddeck-xbox/' + name for name in
+-              ['xodus-cli', 'xodus-service', 'version', 'backend.lock.json', 'runtime.lock.json', 'LICENSE.xodus', 'LICENSE.nexus', 'LICENSE.LGPL-2.1', 'LICENSE.nghttp2',
+-               'windows/xgameruntime.dll', 'windows/winhttp.dll', 'windows/windows.web.dll', 'windows/twinapi.appcore.dll', 'windows/libnghttp2.dll',
+-               'compat/PlayFabGameSave.dll', 'LICENSE.runtime-compat']]
+     paths += ['assets/linuxfs/' + name for name in
+               ['usr/local/share/droiddeck/ime-files.json', 'usr/local/share/droiddeck/ibus.profile',
+                'usr/local/lib/droiddeck-ime/ibus-engine-pinyin', 'usr/local/lib/droiddeck-ime/libpyzy-1.0.so.0',
+@@ -154,7 +148,8 @@ def required():
+     paths += ['assets/desktop-removal/' + name for name in
+               ['lxqt-r1.tsv.gzip', 'kde-remove.tsv.gzip', 'kde-keep.txt.gzip',
+                'emulators-keep.txt.gzip', 'versions.txt', 'sources.json']]
+-    paths += ['assets/hybris/runtime.tzst', 'assets/hybris/version.txt']
++    paths += ['assets/hybris/runtime.tzst', 'assets/hybris/version.txt',
++              'assets/linuxfs/usr/local/lib/droiddeck-dirt/ws2_32.dll']
+     return paths
+ 
+ 
+@@ -266,13 +261,16 @@ def windows_binaries(package):
+ 
+ def check_apk(apk, root=ROOT):
+     data = verify(root)
+-    packs = {name: pack_digests(root, name) for name in PACK_NAMES
+-             if name not in ('ubisoft', 'rockstar', 'dirt', 'epic') or (root / PACKS / (name + '.tar.zst')).is_file()}
++    packs = {name: pack_digests(root, name) for name in PACK_NAMES}
+     for name, rel in PROOT_LOADER.items():
+         if packs['proot'].get(rel) != data['outputs'][name]['sha256']:
+             raise ValueError('Add-on pack proot is missing or has a stale ' + rel)
+     with ZipFile(apk) as package:
+         names = set(package.namelist())
++        for pack in PACK_NAMES:
++            with package.open(f"assets/packs/{pack}.tar.zst") as bundled:
++                if hashlib.file_digest(bundled, "sha256").hexdigest() != digest(root / PACKS / (pack + ".tar.zst")):
++                    raise ValueError("APK carries a stale bundled pack: " + pack)
+         for name in sorted(names):
+             prefix = next((p for p in PACKED if name.startswith(p)), None)
+             if prefix:
+@@ -280,8 +278,6 @@ def check_apk(apk, root=ROOT):
+         for library in PACKED_LIBRARIES:
+             if library in names:
+                 raise ValueError('APK still carries ' + library + ', which the tracking pack provides')
+-            if library.rsplit('/', 1)[1] not in packs['tracking']:
+-                raise ValueError('Tracking pack missing ' + library)
+         for name, output in data['outputs'].items():
+             if name in PACKED_FILES:
+                 pack, rel = PACKED_FILES[name]

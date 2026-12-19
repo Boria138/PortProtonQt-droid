@@ -1,0 +1,37 @@
+DroidDeck: дополнение для Adreno
+
+Применяется после droiddeck-android.patch только для Adreno.
+  app/build.gradle: не вкладывать PowerVR в APK; пакет и его контрольная
+    сумма остаются доступны на этапе сборки.
+  tools/release/runtime_inputs.py: проверять отсутствие PowerVR в APK
+    и по-прежнему сверять контрольные суммы остальных пакетов.
+
+diff --git a/app/build.gradle b/app/build.gradle
+index 803927b..065583e 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -339,7 +339,7 @@ tasks.named('preBuild').configure { dependsOn(stageGogNotices) }
+ 
+ // PortProtonQt bundles its runtime packs in CI too.
+     def stageLocalPacks = tasks.register('stageLocalPacks', Sync) {
+-        from(layout.buildDirectory.dir('packs')) { include '*.tar.zst' }
++        from(layout.buildDirectory.dir('packs')) { include '*.tar.zst'; exclude 'powervr.tar.zst' }
+         into(layout.buildDirectory.dir('localPackAssets/packs'))
+     }
+     android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('localPackAssets'))
+diff --git a/tools/release/runtime_inputs.py b/tools/release/runtime_inputs.py
+index 3b2d53c..4868df6 100644
+--- a/tools/release/runtime_inputs.py
++++ b/tools/release/runtime_inputs.py
+@@ -267,7 +267,11 @@ def check_apk(apk, root=ROOT):
+             raise ValueError('Add-on pack proot is missing or has a stale ' + rel)
+     with ZipFile(apk) as package:
+         names = set(package.namelist())
++        if "assets/packs/powervr.tar.zst" in names:
++            raise ValueError("Adreno APK unexpectedly carries the PowerVR pack")
+         for pack in PACK_NAMES:
++            if pack == "powervr":
++                continue
+             with package.open(f"assets/packs/{pack}.tar.zst") as bundled:
+                 if hashlib.file_digest(bundled, "sha256").hexdigest() != digest(root / PACKS / (pack + ".tar.zst")):
+                     raise ValueError("APK carries a stale bundled pack: " + pack)

@@ -1,0 +1,22 @@
+<resources>
+    <string name="ppqt_restore_runtime">Восстановить Linux-среду из файла</string>
+    <string name="ppqt_restore_runtime_check">Проверка архива Linux-среды…</string>
+    <string name="ppqt_storage_title">Общая внутренняя память</string>
+    <string name="ppqt_storage_hint">Разрешите доступ к файлам, чтобы открывать игры и установщики из общей памяти. PortProtonQt может работать и без этого доступа.</string>
+    <string name="ppqt_storage_allow">Разрешить доступ</string>
+    <string name="ppqt_storage_skip">Продолжить без доступа</string>
+    <string name="ppqt_storage_settings_error">Не удалось открыть настройки доступа к файлам.</string>
+    <string name="ppqt_open">Открыть PortProtonQt</string>
+    <string name="ppqt_home_page">PortProtonQt</string>
+    <string name="ppqt_install_runtime">Установить Linux-среду</string>
+    <string name="ppqt_language_hint">PortProtonQt будет использовать этот язык при следующем запуске.</string>
+    <string name="ppqt_data_title">Темы и Custom Data</string>
+    <string name="ppqt_data_themes">Темы</string>
+    <string name="ppqt_data_custom">Custom Data</string>
+    <string name="ppqt_data_export">Экспорт: %1$s</string>
+    <string name="ppqt_data_import">Импорт: %1$s</string>
+    <string name="ppqt_data_confirm">Скопировать содержимое выбранной папки в раздел «%1$s»? Одноимённые файлы будут заменены. Импортируйте только файлы из доверенных источников.</string>
+    <string name="ppqt_data_copying">Копирование файлов PortProtonQt…</string>
+    <string name="ppqt_data_done">Файлы PortProtonQt скопированы.</string>
+    <string name="ppqt_data_failed">Не удалось завершить копирование: %1$s</string>
+</resources>

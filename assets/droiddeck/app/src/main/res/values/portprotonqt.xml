@@ -1,0 +1,22 @@
+<resources>
+    <string name="ppqt_restore_runtime">Restore Linux runtime from file</string>
+    <string name="ppqt_restore_runtime_check">Checking the runtime archive…</string>
+    <string name="ppqt_storage_title">Shared internal storage</string>
+    <string name="ppqt_storage_hint">Allow file access to use games and installers from shared storage. PortProtonQt can run without it.</string>
+    <string name="ppqt_storage_allow">Allow access</string>
+    <string name="ppqt_storage_skip">Continue without access</string>
+    <string name="ppqt_storage_settings_error">File access settings could not be opened.</string>
+    <string name="ppqt_open">Open PortProtonQt</string>
+    <string name="ppqt_home_page">PortProtonQt</string>
+    <string name="ppqt_install_runtime">Install Linux runtime</string>
+    <string name="ppqt_language_hint">PortProtonQt uses this language the next time it starts.</string>
+    <string name="ppqt_data_title">Themes and Custom Data</string>
+    <string name="ppqt_data_themes">Themes</string>
+    <string name="ppqt_data_custom">Custom Data</string>
+    <string name="ppqt_data_export">Export: %1$s</string>
+    <string name="ppqt_data_import">Import: %1$s</string>
+    <string name="ppqt_data_confirm">Copy the contents of the selected folder to %1$s? Files with the same name will be replaced. Only import files you trust.</string>
+    <string name="ppqt_data_copying">Copying PortProtonQt files…</string>
+    <string name="ppqt_data_done">PortProtonQt files copied.</string>
+    <string name="ppqt_data_failed">Could not finish copying: %1$s</string>
+</resources>

@@ -25,7 +25,14 @@ git clone --quiet --shared --no-checkout -- "$source_repo" "$checkout"
 git -C "$checkout" remote set-url origin "$origin"
 git -C "$checkout" checkout --quiet --detach "$commit"
 git -C "$checkout" submodule update --init --recursive --jobs 4
-PPQT_GPU_VARIANT="$variant" python3 "$root/apply-android-overlay.py" "$checkout"
+# Apply the common Android shell changes, then omit PowerVR only for Adreno.
+git -C "$checkout" apply --index "$root/droiddeck-android.patch"
+if [[ "$variant" == adreno ]]; then
+    git -C "$checkout" apply --index "$root/droiddeck-adreno.patch"
+fi
+
+# New Kotlin sources and Android resources live outside the patches.
+cp -R -- "$root/assets/droiddeck/app/src/main/." "$checkout/app/src/main/"
 
 asset=assets/portprotonqt/PortProtonQt.AppImage
 asset_file=$checkout/app/src/main/$asset
