@@ -1,3 +1,23 @@
+PortProtonQt: адаптация AppImage для Android AArch64
+
+Назначение изменений:
+  Упаковка AppImage: отключается дополнительный SquashFS с миниатюрами,
+    который DroidDeck может принять за основной DwarFS. Жёсткие ссылки
+    в AppDir заменяются отдельными файлами: распаковщик под Android PRoot
+    не восстанавливает ссылки обёрток sharun.
+  Запуск и библиотека: интерфейс открывается на весь экран, а тихий запуск
+    игры не показывает окно. Служебный ярлык DroidDeck для PortProtonQt
+    не попадает в библиотеку игр. Через диалог добавления и перетаскивание
+    можно добавить Windows-программу или образ диска, но не Linux-бинарник.
+  Ограничения Android-сборки: отключаются самообновление AppImage, системный
+    трей и системная экранная клавиатура PortProtonQt; убираются интеграция
+    со Steam и элементы GOG/EGS. MangoHud и vkBasalt отключаются при запуске
+    игр; Gamescope остаётся, но запускается без --mangoapp.
+  Proton: по умолчанию PROTON_GE (GE-Proton11-16-aarch64)
+  Менеджер версий Wine: вкладка DroidDeck-Proton
+  Совместимость PPDB: PROTON_LG и WINE_LG, включая закреплённые версии,
+    разрешаются как PROTON_GE при чтении настроек
+
 diff --git a/build-aux/AppImage/portprotonqt-appimage.sh b/build-aux/AppImage/portprotonqt-appimage.sh
 --- a/build-aux/AppImage/portprotonqt-appimage.sh
 +++ b/build-aux/AppImage/portprotonqt-appimage.sh
@@ -46,9 +66,59 @@ diff --git a/build-aux/AppImage/portprotonqt-appimage.sh b/build-aux/AppImage/po
  # Turn AppDir into AppImage
  quick-sharun --make-appimage
 diff --git a/build-aux/share/portproton/scripts/functions_helper b/build-aux/share/portproton/scripts/functions_helper
+index 55e8a7b0..aa708a7c 100755
 --- a/build-aux/share/portproton/scripts/functions_helper
 +++ b/build-aux/share/portproton/scripts/functions_helper
-@@ -2930,7 +2930,6 @@ pw_prepare_gamescope_launch () {
+@@ -1113,7 +1113,7 @@ check_user_conf () {
+ # export GALLIUM_HUD=fps
+ export PW_GPU_USE="disabled"
+ # Optional defaults for executables without matching db values:
+-# export PW_DEFAULT_WINE_USE="WINE_LG"
++# export PW_DEFAULT_WINE_USE="PROTON_GE"
+ # export PW_DEFAULT_PREFIX_NAME="DEFAULT"
+ # export PW_DEFAULT_VULKAN_USE="2"
+ EOF
+@@ -1129,6 +1129,17 @@ EOF
+     source "$USER_CONF"
+ }
+ 
++pw_resolve_wine_alias () {
++    # Stock and user PPDBs may still select LG builds, which have no ARM64 release.
++    case "${PW_WINE_USE^^}" in
++        */*) ;;
++        PROTON_GE|PROTON_LG|PROTON_LG_*|WINE_LG|WINE_LG_*|WINE_*_LG)
++            export PW_WINE_USE="${PW_PROTON_GE_VER}"
++            ;;
++    esac
++}
++export -f pw_resolve_wine_alias
++
+ init_wine_ver () {
+     if [[ "${PW_WINE_VER}" == "USE_SYSTEM_WINE" ]]
+     then export PW_WINE_USE="USE_SYSTEM_WINE"
+@@ -1159,11 +1170,7 @@ init_wine_ver () {
+             IFS="$orig_IFS"
+         fi
+ 
+-        if [[ "$PW_WINE_USE" == PROTON_LG ]]
+-        then export PW_WINE_USE="${PW_PROTON_LG_VER}"
+-        elif [[ "$PW_WINE_USE" == WINE_LG ]]
+-        then export PW_WINE_USE="${PW_WINE_LG_VER}"
+-        fi
++        pw_resolve_wine_alias
+ 
+         PW_EXTERNAL_WINE_DIR=0
+         if [[ "${PW_WINE_USE}" = /* ]] && [[ -d "${PW_WINE_USE}" ]] ; then
+@@ -2083,8 +2090,6 @@ pw_init_db () {
+                 if [[ -n "${PORTWINE_DB}" ]] ; then
+                     PORTWINE_DB_FILE=$(grep -il "#${PORTWINE_DB}.exe" "${PORT_SCRIPTS_PATH}/portwine_db"/*)
+                     export PORTWINE_DB_FILE
+-                    use_exiftool "$PW_EXE_FILE"
+-                    grep -q "Sony" "${PW_TMPFS_PATH}/exiftool.tmp" && PW_WINE_USE="WINE_LG"
+                     if [[ -n "${PORTWINE_DB_FILE}" ]] ; then
+                         try_copy_file "${PORTWINE_DB_FILE}" "${PW_EXE_FILE}".ppdb
+                         export PORTWINE_DB_FILE="${PW_EXE_FILE}".ppdb
+@@ -2934,7 +2939,6 @@ pw_prepare_gamescope_launch () {
  
          [[ "${PW_GS_ENABLE_GAMESCOPE_WSI}" == "1" ]] && export ENABLE_GAMESCOPE_WSI="1"
          [[ "${PW_GS_SDL_VIDEODRIVER_X11}" == "1" ]] && export SDL_VIDEODRIVER="x11"
@@ -56,7 +126,7 @@ diff --git a/build-aux/share/portproton/scripts/functions_helper b/build-aux/sha
          if [[ "${PW_GS_HDR_ENABLE}" == "1" && "${PW_GS_ENABLE_GAMESCOPE_WSI}" == "1" ]] ; then
              export ENABLE_HDR_WSI="1"
              export DXVK_HDR="1"
-@@ -2941,7 +2940,11 @@ pw_prepare_gamescope_launch () {
+@@ -2945,7 +2949,11 @@ pw_prepare_gamescope_launch () {
              [[ -n "${PW_GS_FILTER_MODE}" && "${PW_GS_FILTER_MODE}" != "disabled" ]] && export PW_WINE_FULLSCREEN_FSR="0"
          fi
          edit_db_from_gui PW_GAMESCOPE_ARGS_NEW
@@ -69,7 +139,7 @@ diff --git a/build-aux/share/portproton/scripts/functions_helper b/build-aux/sha
      fi
  }
  
-@@ -3409,16 +3412,6 @@ start_portproton () {
+@@ -3413,16 +3421,6 @@ start_portproton () {
          fi
      fi
  
@@ -86,7 +156,15 @@ diff --git a/build-aux/share/portproton/scripts/functions_helper b/build-aux/sha
      pw_select_gpu
  
      if [[ -f "$PATH_TO_GAME/dxvk.conf" ]] ; then
-@@ -4261,8 +4254,7 @@ start_portproton () {
+@@ -3642,7 +3640,6 @@ start_portproton () {
+     fi
+ 
+     if [[ $PW_USE_SUPPLIED_DXVK_VKD3D == "1" ]] \
+-    && [[ ! $PW_WINE_USE =~ (PROTON_LG|WINE_LG) ]] \
+     && [[ -f "${WINEDIR}/lib64/wine/dxvk/d3d9.dll" || -f "${WINEDIR}/lib/wine/dxvk/${PW_SUPPLIED_PE64_ARCH}/d3d9.dll" ]] ; then
+         if [[ -f "${WINEDIR}/lib64/wine/dxvk/d3d10.dll" && -f "${WINEDIR}/lib64/wine/dxvk/d3d10_1.dll" ]] ; then
+             CP_DXVK_FILES="d3d11 d3d10core d3d10_1 d3d10 d3d9 dxgi"
+@@ -4265,8 +4262,7 @@ start_portproton () {
      # fixed msxml3 with new wine
      get_and_set_reg_file --delete 'Software\Wine\DllOverrides' '*msxml3'
  
@@ -96,98 +174,76 @@ diff --git a/build-aux/share/portproton/scripts/functions_helper b/build-aux/sha
      pw_lsfg_vk_check
      pw_save_session_env || print_warning "Could not save Wine session environment"
  }
-@@ -4787,30 +4779,60 @@ gui_proton_downloader () {
-     elif [[ "${PW_WINE_USE^^}" == WINE_*_LG ]] || [[ "${PW_WINE_USE^^}" == WINE_LG ]]
-     then PW_WINE_USE="${PW_WINE_LG_VER}"
-     fi
-+    local droiddeck_tag="" droiddeck_latest=0 dir name
-+    local droiddeck_pattern='^droiddeck-proton-([0-9]+-[0-9]+(\.[0-9]+)*)-aarch64$'
-+    if [[ "${PW_WINE_USE^^}" == DROIDDECK_PROTON ]] ; then
-+        droiddeck_latest=1
-+        PW_WINE_USE=$(curl -fsSL --max-time 5 https://api.github.com/repos/Droid-Deck/DroidDeck-Proton/releases/latest \
-+            | python_module json_tools droiddeck-proton-version 2>/dev/null) || PW_WINE_USE=""
-+        if [[ ! "${PW_WINE_USE,,}" =~ $droiddeck_pattern ]] ; then
-+            PW_WINE_USE=$(
-+                for dir in "${PORT_DATA_PATH}/data/dist/"* ; do
-+                    name=${dir##*/}
-+                    if [[ -d "$dir" && "${name,,}" =~ $droiddeck_pattern ]] ; then
-+                        printf '%s\n' "${name,,}"
-+                    fi
-+                done | sort -V | tail -n 1
-+            )
-+            if [[ -z "$PW_WINE_USE" ]] ; then
-+                fatal "Could not find the latest DroidDeck-Proton AArch64 release and no local version is installed"
-+                return 1
-+            fi
-+        fi
-+    fi
-+    if [[ "${PW_WINE_USE,,}" =~ $droiddeck_pattern ]] ; then
-+        droiddeck_tag="DroidDeck-Proton-${BASH_REMATCH[1]}"
-+        PW_WINE_USE="${droiddeck_tag}-aarch64"
-+    fi
+@@ -4798,11 +4794,7 @@ gui_proton_downloader () {
+     create_new_dir "${PORT_DATA_PATH}/data/dist"
+ 
+     PW_WINE_USE="$1"
+-    if [[ "${PW_WINE_USE^^}" == PROTON_LG ]]
+-    then PW_WINE_USE="${PW_PROTON_LG_VER}"
+-    elif [[ "${PW_WINE_USE^^}" == WINE_*_LG ]] || [[ "${PW_WINE_USE^^}" == WINE_LG ]]
+-    then PW_WINE_USE="${PW_WINE_LG_VER}"
+-    fi
++    pw_resolve_wine_alias
      export PW_WINE_USE
  
      if [[ "${PW_WINE_USE}" = /* ]] && [[ -d "${PW_WINE_USE}" ]] ; then
-         return 0
--    elif [[ -d "${PORT_DATA_PATH}/data/dist/${PW_WINE_USE^^}" ]] ; then
-+    elif [[ -d "${PORT_DATA_PATH}/data/dist/${PW_WINE_USE^^}" ]] \
-+    || [[ -n "$droiddeck_tag" && -d "${PORT_DATA_PATH}/data/dist/${PW_WINE_USE}" ]] ; then
-         return 0
-     fi
- 
--    METADATA_CLOUD_URL="https://git.linux-gaming.ru/Boria138/PortProton-Wine-Metadata/raw/branch/main/wine_metadata_all.json"
--    METADATA_GITHUB_URL="https://raw.githubusercontent.com/linux-gaming-ru/PortProtonQt-Wine-Metadata/main/wine_metadata_all.json"
--    if [[ "${MIRROR}" == CLOUD ]] ; then
--        METADATA=$(curl -fL -A 'PortProton' -s "$METADATA_CLOUD_URL")
--    else
--        METADATA=$(curl -fL -s "$METADATA_GITHUB_URL")
--    fi
--    if [[ -z "$METADATA" ]] ; then
--        fatal "failed to fetch metadata"
--    fi
--
-     pw_download_get_wine () {
-         local URL_VERSION_PROTON_GIT
-         local VERSION="$1"
-         print_info "Download and install ${VERSION}..."
--        URL_VERSION_PROTON_GIT=$(python_module json_tools wine-url "$VERSION" <<< "$METADATA" 2>/dev/null)
-+        if [[ -n "$droiddeck_tag" ]] ; then
-+            URL_VERSION_PROTON_GIT="https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/${droiddeck_tag}/${VERSION}.tar.gz"
-+        else
-+            local METADATA METADATA_CLOUD_URL METADATA_GITHUB_URL
-+            METADATA_CLOUD_URL="https://git.linux-gaming.ru/Boria138/PortProton-Wine-Metadata/raw/branch/main/wine_metadata_all.json"
-+            METADATA_GITHUB_URL="https://raw.githubusercontent.com/linux-gaming-ru/PortProtonQt-Wine-Metadata/main/wine_metadata_all.json"
-+            if [[ "${MIRROR}" == CLOUD ]] ; then
-+                METADATA=$(curl -fL -A 'PortProton' -s "$METADATA_CLOUD_URL")
-+            else
-+                METADATA=$(curl -fL -s "$METADATA_GITHUB_URL")
-+            fi
-+            if [[ -z "$METADATA" ]] ; then
-+                fatal "failed to fetch metadata"
-+            fi
-+            URL_VERSION_PROTON_GIT=$(python_module json_tools wine-url "$VERSION" <<< "$METADATA" 2>/dev/null)
-+        fi
-         if [[ -z "$URL_VERSION_PROTON_GIT" ]]; then
-             fatal "no URL found for version ${VERSION}"
-         fi
-@@ -4823,7 +4845,7 @@ gui_proton_downloader () {
+@@ -4839,7 +4831,8 @@ gui_proton_downloader () {
          if try_download "${URL_VERSION_PROTON_GIT}" "${PORT_DATA_PATH}/data/tmp/$FILENAME" "$USE_MIRROR" ; then
              if unpack "${PORT_DATA_PATH}/data/tmp/${FILENAME}" "${PORT_DATA_PATH}/data/dist/" ; then
                  try_remove_file "${PORT_DATA_PATH}/data/tmp/${FILENAME}"
 -                if [[ -n "${PW_EXE_FILE}" ]] ; then
-+                if [[ -n "${PW_EXE_FILE}" && "$droiddeck_latest" != 1 ]] ; then
++                # Keep the default and legacy aliases in the PPDB instead of pinning GE.
++                if [[ -n "${PW_EXE_FILE}" && "${VERSION^^}" != "${PW_PROTON_GE_VER^^}" ]] ; then
                      PW_WINE_USE=${VERSION^^}
                      edit_db_from_gui PW_WINE_USE
                  fi
+@@ -4880,7 +4873,7 @@ gui_edit_db () {
+     if [[ ! -e "/var/run/dbus/system_bus_socket" ]] ; then
+         DISABLE_EDIT_DB_LIST+=" PW_USE_INHIBIT_SLEEP"
+     fi
+-    if [[ $PW_WINE_USE =~ (PROTON_LG|WINE_LG) ]] || [[ $PW_VULKAN_USE == "0" ]] ; then
++    if [[ $PW_VULKAN_USE == "0" ]] ; then
+         DISABLE_EDIT_DB_LIST+=" PW_USE_SUPPLIED_DXVK_VKD3D"
+     fi
+ 
+diff --git a/build-aux/share/portproton/scripts/start.sh b/build-aux/share/portproton/scripts/start.sh
+index c3791e09..d71458c4 100755
+--- a/build-aux/share/portproton/scripts/start.sh
++++ b/build-aux/share/portproton/scripts/start.sh
+@@ -325,9 +325,9 @@ Usage examples:
+   portproton cli --del-user-conf PW_MANGOHUD
+   portproton cli --backup-prefix DEFAULT /path/to/backup/directory
+   portproton cli --restore-prefix /path/to/backup/file.ppack
+-  portproton cli --wine-session-tool winecfg WINE_LG DEFAULT
+-  portproton cli --winetricks-list-all WINE_LG DEFAULT
+-  portproton cli --winetricks-install WINE_LG DEFAULT --no-force corefonts
++  portproton cli --wine-session-tool winecfg PROTON_GE DEFAULT
++  portproton cli --winetricks-list-all PROTON_GE DEFAULT
++  portproton cli --winetricks-install PROTON_GE DEFAULT --no-force corefonts
+   portproton cli --mangohud-preview \"fps,frametime,cpu_temp,gpu_temp\"
+   portproton cli --autoinstall /path/to/script.ppai
+             "
 diff --git a/build-aux/share/portproton/scripts/var b/build-aux/share/portproton/scripts/var
+index e5b8187e..5d8fac59 100755
 --- a/build-aux/share/portproton/scripts/var
 +++ b/build-aux/share/portproton/scripts/var
+@@ -2,8 +2,8 @@
+ ########################################################################
+ 
+ ###BASE VARIABLES###
+-export PW_PROTON_LG_VER="PROTON_LG_10-30"
+-export PW_WINE_LG_VER="WINE_LG_11-10"
++# Match the AArch64 archive name in the shared Wine metadata.
++export PW_PROTON_GE_VER="GE-Proton11-16-aarch64"
+ export PW_LIBS_VER="_v3.0.20260218"
+ export PW_PLUGINS_VER="_v20"
+ export D7VK_VAR_VER="v1.10"
 @@ -30,7 +30,7 @@ export PW_RT_MOUNT_RO=("")
  export PW_RT_MOUNT_RW=("/media" "/mnt" "/run/media/${USER}" "${PORT_DATA_PATH}")
  
  ###OTHER VARIABLES###
 -check_variables PW_WINE_USE "PROTON_LG"
-+check_variables PW_WINE_USE "DROIDDECK_PROTON"
++check_variables PW_WINE_USE "PROTON_GE"
  check_variables PROTON_USE_XALIA "0"
  check_variables PW_USE_RUNTIME "1"
  check_variables PW_USE_D7VK "0"
@@ -414,6 +470,7 @@ diff --git a/portprotonqt/app.py b/portprotonqt/app.py
      class InitialCommandWorker(QThread):
          """Worker thread to run initial PortProton command without blocking UI."""
 diff --git a/portprotonqt/cli.py b/portprotonqt/cli.py
+index 1f4544f3..6d284047 100644
 --- a/portprotonqt/cli.py
 +++ b/portprotonqt/cli.py
 @@ -56,21 +56,6 @@ def parse_args():
@@ -438,7 +495,22 @@ diff --git a/portprotonqt/cli.py b/portprotonqt/cli.py
      parser.add_argument(
          "--clear-cache",
          action="store_true",
-@@ -348,8 +333,6 @@ def list_games() -> list[dict]:
+@@ -222,11 +207,9 @@ def _get_game_runtime(
+     settings.update(overrides)
+     runner = overrides.get("PW_WINE_VER") or overrides.get("PW_WINE_USE", runner)
+     prefix = overrides.get("PW_PREFIX_NAME", prefix)
+-    resolved_runner = runner
+-    if runner == "PROTON_LG":
+-        resolved_runner = variables.get("PW_PROTON_LG_VER")
+-    elif runner and (runner == "WINE_LG" or runner.startswith("WINE_") and runner.endswith("_LG")):
+-        resolved_runner = variables.get("PW_WINE_LG_VER")
++    from portprotonqt.settings_manager import resolve_wine_alias
++
++    resolved_runner = resolve_wine_alias(runner, variables) if runner else runner
+     runner_path = None
+     if resolved_runner and resolved_runner != "USE_SYSTEM_WINE":
+         runner_path = Path(resolved_runner) if Path(resolved_runner).is_absolute() else (
+@@ -348,8 +331,6 @@ def list_games() -> list[dict]:
      overrides = _read_game_settings(Path(location) / "data/user.conf") if location else {}
      games = _list_portproton_games(location, variables, overrides)
      games.extend(_list_steam_games())
@@ -447,7 +519,7 @@ diff --git a/portprotonqt/cli.py b/portprotonqt/cli.py
      return games
  
  
-@@ -572,10 +555,8 @@ def remove_steam_compat_tool() -> bool:
+@@ -572,10 +553,8 @@ def remove_steam_compat_tool() -> bool:
  def clear_cache() -> bool:
      """Clear PortProtonQt cache."""
      from portprotonqt.config import cache_config
@@ -458,6 +530,21 @@ diff --git a/portprotonqt/cli.py b/portprotonqt/cli.py
      print("PortProtonQt cache cleared")
      return True
  
+diff --git a/portprotonqt/compatibility_report.py b/portprotonqt/compatibility_report.py
+index 1ebcc28f..2a20cff9 100644
+--- a/portprotonqt/compatibility_report.py
++++ b/portprotonqt/compatibility_report.py
+@@ -464,10 +464,6 @@ def _compatibility_suggestions(
+     needs_dotnet = needs_dotnet or "WPF" in findings.get("Frameworks", [])
+     if needs_dotnet and prefix_name != "DOTNET":
+         suggestions.append("Use the DOTNET prefix.")
+-    installers = findings.get("Installer", [])
+-    wine_version = environment.get("PW_WINE_USE", "")
+-    if installers and not wine_version.startswith("WINE_LG"):
+-        suggestions.append("Use WINE_LG for installers.")
+     winetricks_log = environment.get("PW_WINETRICKS_LOG", "").lower()
+     missing_vcrun = [
+         components[-1]
 diff --git a/portprotonqt/config/display.py b/portprotonqt/config/display.py
 --- a/portprotonqt/config/display.py
 +++ b/portprotonqt/config/display.py
@@ -897,6 +984,28 @@ diff --git a/portprotonqt/context_menu_manager.py b/portprotonqt/context_menu_ma
  class CustomLineEdit(QLineEdit):
  
      def __init__(self, *args, theme=None, **kwargs):
+diff --git a/portprotonqt/debug_utils/env_utils.py b/portprotonqt/debug_utils/env_utils.py
+index cf9425a2..b30bdd5c 100644
+--- a/portprotonqt/debug_utils/env_utils.py
++++ b/portprotonqt/debug_utils/env_utils.py
+@@ -6,7 +6,7 @@ import subprocess
+ 
+ from portprotonqt.logger import get_logger
+ from portprotonqt.config import get_portproton_location, get_portproton_scripts_path
+-from portprotonqt.settings_manager import resolve_lg_wine_alias
++from portprotonqt.settings_manager import resolve_wine_alias
+ 
+ logger = get_logger(__name__)
+ 
+@@ -194,7 +194,7 @@ def get_wine_version(portproton_path: str, exe_path: str | None = None) -> str:
+     """Get Wine/Proton version in use."""
+     env_vars = get_portproton_env(exe_path)
+     wine_version = env_vars.get("PW_WINE_USE", "Unknown")
+-    resolved_version = resolve_lg_wine_alias(wine_version, env_vars)
++    resolved_version = resolve_wine_alias(wine_version, env_vars)
+     if os.path.isabs(resolved_version):
+         base_name = os.path.basename(resolved_version.rstrip(os.sep)) or resolved_version
+         return _normalize_dist_name(base_name)
 diff --git a/portprotonqt/detail_pages/__init__.py b/portprotonqt/detail_pages/__init__.py
 --- a/portprotonqt/detail_pages/__init__.py
 +++ b/portprotonqt/detail_pages/__init__.py
@@ -1189,6 +1298,7 @@ diff --git a/portprotonqt/dialogs/base.py b/portprotonqt/dialogs/base.py
          if exe_path.lower().endswith(DISC_IMAGE_EXTENSIONS):
              parent_widget = cast("MainWindow | None", self.parentWidget())
 diff --git a/portprotonqt/dialogs/proton_manager.py b/portprotonqt/dialogs/proton_manager.py
+index 4c5b704a..d7c9aaac 100644
 --- a/portprotonqt/dialogs/proton_manager.py
 +++ b/portprotonqt/dialogs/proton_manager.py
 @@ -29,7 +29,6 @@ from portprotonqt.dialogs.wine_loader import (
@@ -1199,16 +1309,25 @@ diff --git a/portprotonqt/dialogs/proton_manager.py b/portprotonqt/dialogs/proto
  
  logger = get_logger(__name__)
  theme_manager = ThemeManager()
+@@ -110,7 +109,7 @@ class ProtonManager(DraggableDialog):
+     def install_local_archives(self, archive_paths: list[str]) -> None:
+         self.assets_to_download = [
+             {
+-                'source_name': 'proton_lg',
++                'source_name': 'local',
+                 'asset_name': os.path.basename(path),
+                 'local_path': path,
+             }
 @@ -316,7 +315,7 @@ class ProtonManager(DraggableDialog):
              filtered_entries = self.filter_entries_by_cpu_level(entries, source_name)
              if filtered_entries:
                  tabs.append((source_name, sorted(filtered_entries, key=version_sort_key)))
 -        tabs.sort(key=lambda item: (item[0] != 'proton_lg', item[0]))
-+        tabs.sort(key=lambda item: (item[0] != 'DroidDeck-Proton', item[0] != 'proton_lg', item[0]))
++        tabs.sort(key=lambda item: (item[0] != 'proton_ge', item[0]))
          self.selected_assets.clear()
          self.tab_widget.clear()
          self._wine_tab_queue = tabs
-@@ -365,14 +364,8 @@ class ProtonManager(DraggableDialog):
+@@ -365,17 +364,13 @@ class ProtonManager(DraggableDialog):
              filtered_entries = self.filter_entries_by_cpu_level(entries, source_key)
              if filtered_entries:
                  tabs_dict[source_key] = filtered_entries
@@ -1220,12 +1339,26 @@ diff --git a/portprotonqt/dialogs/proton_manager.py b/portprotonqt/dialogs/proto
 -            entries = tabs_dict[source_key]
 -            if self.create_tab_from_entries(source_key, entries):
 -                pass
-+        for source_key in sorted(tabs_dict, key=lambda key: (key != 'DroidDeck-Proton', key != 'proton_lg', key)):
++        for source_key in sorted(tabs_dict, key=lambda key: (key != 'proton_ge', key)):
 +            self.create_tab_from_entries(source_key, tabs_dict[source_key])
          return True
  
      def filter_entries_by_cpu_level(self, entries, source_name):
-@@ -551,26 +544,9 @@ class ProtonManager(DraggableDialog):
++        if source_name.lower() in ('proton_lg', 'wine_lg'):
++            return []
+         is_arm = platform.machine().lower().startswith(('arm', 'aarch64'))
+         filtered_entries = []
+         for entry in entries:
+@@ -524,6 +519,8 @@ class ProtonManager(DraggableDialog):
+             return "N/A"
+         basename = os.path.splitext(name)[0]
+         basename = os.path.splitext(basename)[0]
++        if basename.startswith('DroidDeck-Proton-'):
++            return basename.removeprefix('DroidDeck-Proton-').removesuffix('-aarch64')
+         if 'GE-Proton' in basename:
+             parts = basename.split('-')
+             if len(parts) >= 2:
+@@ -551,26 +548,9 @@ class ProtonManager(DraggableDialog):
              expected_dir = os.path.join(dist_path, dirname)
              if os.path.exists(expected_dir):
                  return True
@@ -1253,7 +1386,7 @@ diff --git a/portprotonqt/dialogs/proton_manager.py b/portprotonqt/dialogs/proto
          portproton_location = self.portproton_location
          if portproton_location is None:
              return ""
-@@ -631,17 +607,6 @@ class ProtonManager(DraggableDialog):
+@@ -631,17 +611,6 @@ class ProtonManager(DraggableDialog):
          installed_versions = []
          seen_paths = set()
          version_dirs = [dist_path]
@@ -1272,9 +1405,42 @@ diff --git a/portprotonqt/dialogs/proton_manager.py b/portprotonqt/dialogs/proto
              for version_name in os.listdir(version_dir):
                  version_path = os.path.join(version_dir, version_name)
 diff --git a/portprotonqt/dialogs/settings_dialog.py b/portprotonqt/dialogs/settings_dialog.py
+index 2fc6654f..0b394636 100644
 --- a/portprotonqt/dialogs/settings_dialog.py
 +++ b/portprotonqt/dialogs/settings_dialog.py
-@@ -248,9 +248,6 @@ class ExeSettingsDialog(
+@@ -67,12 +67,13 @@ from portprotonqt.preloader import Preloader
+ from portprotonqt.qt_utils import get_screen_info, get_system_dpi_for_wine
+ from portprotonqt.settings_manager import (
+     ADVANCED_SETTING_KEYS,
++    canonical_wine_alias,
+     get_available_prefix_options,
+     get_available_wine_options,
+     get_advanced_settings,
+     get_toggle_settings,
+     is_unsupported_lg_wine,
+-    read_lg_dist_versions_from_var,
++    read_dist_versions_from_var,
+ )
+ from portprotonqt.theme_manager import ThemeManager
+ from portprotonqt.virtual_keyboard import VirtualKeyboard
+@@ -184,14 +185,14 @@ class ExeSettingsDialog(
+             return
+ 
+         self.dist_options = []
+-        self.lg_dist_aliases = {}
++        self.dist_aliases = {}
+         self.plugins_ver = ""
+         self.prefix_options = []
+         if self.portproton_path and self.game_source != "native":
+             scripts_path = get_portproton_scripts_path()
+             if scripts_path:
+                 var_path = os.path.join(scripts_path, "var")
+-                self.lg_dist_aliases = read_lg_dist_versions_from_var(var_path)
++                self.dist_aliases = read_dist_versions_from_var(var_path)
+                 try:
+                     with open(var_path, encoding="utf-8") as var_file:
+                         for line in var_file:
+@@ -248,9 +249,6 @@ class ExeSettingsDialog(
  
          self.setup_ui()
          if self.user_conf:
@@ -1284,7 +1450,7 @@ diff --git a/portprotonqt/dialogs/settings_dialog.py b/portprotonqt/dialogs/sett
              self.clear_ppdb_button.clicked.disconnect()
              self.clear_ppdb_button.setText(_("Clear All"))
              self.clear_ppdb_button.clicked.connect(self.clear_user_conf)
-@@ -586,21 +583,22 @@ class ExeSettingsDialog(
+@@ -586,21 +584,22 @@ class ExeSettingsDialog(
  
          button_layout = QHBoxLayout()
          self.cancel_button = AutoSizeButton(_("Close"), icon=ThemeManager().get_icon("cancel", as_path=True))
@@ -1312,7 +1478,22 @@ diff --git a/portprotonqt/dialogs/settings_dialog.py b/portprotonqt/dialogs/sett
          self.clear_ppdb_button.clicked.connect(self.clear_ppdb_file)
          self._install_line_edit_event_filters()
  
-@@ -762,31 +760,6 @@ class ExeSettingsDialog(
+@@ -725,9 +724,11 @@ class ExeSettingsDialog(
+ 
+         wine_key = 'PW_DEFAULT_WINE_USE' if self.user_conf else 'PW_WINE_USE'
+         current_wine_version = self.current_settings.get(wine_key)
+-        if current_wine_version in self.lg_dist_aliases:
+-            self.current_settings[wine_key] = self.lg_dist_aliases[current_wine_version]
+-            current_wine_version = self.current_settings[wine_key]
++        if current_wine_version:
++            alias = canonical_wine_alias(current_wine_version)
++            if alias in self.dist_aliases:
++                current_wine_version = self.dist_aliases[alias]
++                self.current_settings[wine_key] = current_wine_version
+         if (
+             current_wine_version
+             and not is_unsupported_lg_wine(current_wine_version)
+@@ -762,31 +763,6 @@ class ExeSettingsDialog(
          self.settings_loading = False
          self._connect_autosave()
  
@@ -1382,54 +1563,158 @@ diff --git a/portprotonqt/dialogs/settings_gamescope.py b/portprotonqt/dialogs/s
      },
      'clear': {
 diff --git a/portprotonqt/dialogs/wine_loader.py b/portprotonqt/dialogs/wine_loader.py
+index f375c939..f76f3d58 100644
 --- a/portprotonqt/dialogs/wine_loader.py
 +++ b/portprotonqt/dialogs/wine_loader.py
-@@ -12,6 +12,35 @@ from portprotonqt.logger import get_logger
+@@ -1,17 +1,60 @@
+ """Wine metadata loader for PortProtonQt."""
+ 
+ import os
++import re
+ import tempfile
+ 
+ import orjson
+ from PySide6.QtCore import QThread, Signal
+ from PySide6.QtWidgets import QWidget
++from requests import RequestException
+ 
+ from portprotonqt.downloader import Downloader, get_requests_session
+ from portprotonqt.logger import get_logger
  
  logger = get_logger(__name__)
  
++DROIDDECK_SOURCE = "DroidDeck-Proton"
 +DROIDDECK_REPO = "Droid-Deck/DroidDeck-Proton"
 +
 +
 +def load_droiddeck_proton(session):
-+    """Load recent published DroidDeck-Proton archives for the version manager."""
-+    try:
-+        response = session.get(
-+            f"https://api.github.com/repos/{DROIDDECK_REPO}/releases",
-+            params={"per_page": 30},
-+            timeout=5,
-+        )
-+        response.raise_for_status()
-+        entries = []
-+        for release in response.json():
-+            if release["draft"]:
++    """List published ARM64 archives directly from GitHub, not the Wine metadata."""
++    response = session.get(
++        f"https://api.github.com/repos/{DROIDDECK_REPO}/releases",
++        params={"per_page": 30}, timeout=5,
++    )
++    response.raise_for_status()
++    releases = response.json()
++    if not isinstance(releases, list):
++        raise ValueError("Expected a GitHub release list")
++
++    entries = []
++    for release in releases:
++        if not isinstance(release, dict) or release.get("draft"):
++            continue
++        tag = release.get("tag_name")
++        assets = release.get("assets")
++        if not isinstance(tag, str) or not re.fullmatch(r"DroidDeck-Proton-\d+-\d+(?:\.\d+)*", tag):
++            continue
++        if not isinstance(assets, list):
++            continue
++        for asset in assets:
++            if not isinstance(asset, dict):
 +                continue
-+            for asset in release["assets"]:
-+                name = asset["name"]
-+                url = asset["browser_download_url"]
-+                if not name.startswith("DroidDeck-Proton-") or not name.endswith((".tar.gz", ".tar.xz")):
-+                    continue
-+                if not url.startswith(f"https://github.com/{DROIDDECK_REPO}/releases/download/"):
-+                    continue
-+                entries.append({"name": name, "url": url, "size_human": f"{asset['size'] / 1024**2:.1f} MiB"})
-+        return entries
-+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-+        logger.warning("Could not load DroidDeck-Proton releases: %s", error)
-+        return []
++            name = asset.get("name")
++            if name not in (f"{tag}-aarch64.tar.gz", f"{tag}-aarch64.tar.xz"):
++                continue
++            url = f"https://github.com/{DROIDDECK_REPO}/releases/download/{tag}/{name}"
++            if asset.get("browser_download_url") != url:
++                continue
++            entry = {"name": name, "url": url}
++            size = asset.get("size")
++            if isinstance(size, int) and size >= 0:
++                entry["size_human"] = f"{size / 1024**2:.1f} MiB"
++            entries.append(entry)
++    return entries
 +
  
  def get_directory_size(path: str) -> str:
      try:
-@@ -120,6 +149,9 @@ class WineLoadingThread(QThread):
-                 with open(temp_path, 'rb') as f:
-                     metadata = orjson.loads(f.read())
+@@ -89,44 +132,53 @@ class WineLoadingThread(QThread):
+         super().__init__(parent)
+         self.downloader = Downloader(max_workers=1)
  
-+                if entries := load_droiddeck_proton(session):
-+                    metadata["DroidDeck-Proton"] = entries
+-    def run(self):
+-        try:
+-            cloud_url = "https://git.linux-gaming.ru/Boria138/PortProton-Wine-Metadata/raw/branch/main/wine_metadata_all.json"
+-            github_url = (
+-                "https://raw.githubusercontent.com/linux-gaming-ru/"
+-                "PortProtonQt-Wine-Metadata/main/wine_metadata_all.json"
+-            )
+-            from portprotonqt.portproton_api import get_user_conf_setting
+-
+-            json_url = (
+-                cloud_url
+-                if get_user_conf_setting("MIRROR") == "CLOUD"
+-                else github_url
+-            )
+-
+-            with tempfile.NamedTemporaryFile(delete=False, suffix='.json') as tmp:
+-                temp_path = tmp.name
+-
+-            try:
+-                session = get_requests_session()
+-                response = session.get(json_url, stream=True, timeout=30)
++    def _load_metadata(self, session):
++        cloud_url = "https://git.linux-gaming.ru/Boria138/PortProton-Wine-Metadata/raw/branch/main/wine_metadata_all.json"
++        github_url = (
++            "https://raw.githubusercontent.com/linux-gaming-ru/"
++            "PortProtonQt-Wine-Metadata/main/wine_metadata_all.json"
++        )
++        from portprotonqt.portproton_api import get_user_conf_setting
 +
-                 logger.info(f"Successfully loaded JSON metadata with {len(metadata)} entries")
++        json_url = cloud_url if get_user_conf_setting("MIRROR") == "CLOUD" else github_url
++        with tempfile.TemporaryFile() as tmp:
++            with session.get(json_url, stream=True, timeout=30) as response:
+                 response.raise_for_status()
++                for chunk in response.iter_content(chunk_size=8192):
++                    if chunk:
++                        tmp.write(chunk)
++            tmp.seek(0)
++            metadata = orjson.loads(tmp.read())
++        if not isinstance(metadata, dict):
++            raise ValueError("Expected a Wine metadata object")
++        logger.info(f"Successfully loaded JSON metadata with {len(metadata)} entries")
++        return metadata
+ 
+-                with open(temp_path, 'wb') as f:
+-                    for chunk in response.iter_content(chunk_size=8192):
+-                        if chunk:
+-                            f.write(chunk)
+-
+-                with open(temp_path, 'rb') as f:
+-                    metadata = orjson.loads(f.read())
+-
+-                logger.info(f"Successfully loaded JSON metadata with {len(metadata)} entries")
++    def run(self):
++        try:
++            with get_requests_session() as session:
++                metadata_error = None
++                try:
++                    metadata = self._load_metadata(session)
++                except (OSError, ValueError) as error:
++                    metadata_error = error
++                    metadata = {}
++                    logger.warning(f"Could not load shared Wine metadata: {error}")
++
++                metadata.pop(DROIDDECK_SOURCE, None)
++                try:
++                    entries = load_droiddeck_proton(session)
++                except (RequestException, ValueError) as error:
++                    logger.warning(f"Could not load DroidDeck-Proton releases: {error}")
++                else:
++                    if entries:
++                        metadata[DROIDDECK_SOURCE] = entries
++
++                if not metadata and metadata_error is not None:
++                    raise metadata_error
                  self.loading_complete.emit(metadata)
-             finally:
+-            finally:
+-                if os.path.exists(temp_path):
+-                    os.unlink(temp_path)
+         except Exception as e:
+-            logger.error(f"Error loading metadata: {e}")
++            logger.error(f"Error loading Wine versions: {e}")
+             self.loading_error.emit(str(e))
+ 
+ 
 diff --git a/portprotonqt/game_card.py b/portprotonqt/game_card.py
 --- a/portprotonqt/game_card.py
 +++ b/portprotonqt/game_card.py
@@ -1858,49 +2143,95 @@ diff --git a/portprotonqt/native_games.py b/portprotonqt/native_games.py
          if any(part.lower().endswith(WINDOWS_LAUNCH_EXTENSIONS)
                 or part.lower().startswith(("steam://", "gog://", "egs://")) for part in parts):
              return None
-diff --git a/portprotonqt/scripts_utils/json_tools.py b/portprotonqt/scripts_utils/json_tools.py
---- a/portprotonqt/scripts_utils/json_tools.py
-+++ b/portprotonqt/scripts_utils/json_tools.py
-@@ -25,6 +25,19 @@ def _wine_url(metadata: dict[str, Any], version: str) -> str:
-     return ""
+diff --git a/portprotonqt/settings_manager.py b/portprotonqt/settings_manager.py
+index 8ff5559d..3e5eaeb4 100644
+--- a/portprotonqt/settings_manager.py
++++ b/portprotonqt/settings_manager.py
+@@ -9,14 +9,11 @@ from portprotonqt.version_utils import include_pinned_prefixes
+ from portprotonqt.version_utils import version_sort_key
+ 
+ logger = get_logger(__name__)
+-LG_WINE_ALIASES = (
+-    ("PROTON_LG", "PW_PROTON_LG_VER"),
+-    ("WINE_LG", "PW_WINE_LG_VER"),
+-)
++WINE_ALIASES = (("PROTON_GE", "PW_PROTON_GE_VER"),)
  
  
-+def _droiddeck_proton_version(release: Any) -> str:
-+    if not isinstance(release, dict):
-+        return ""
-+    tag = release.get("tag_name")
-+    assets = release.get("assets")
-+    if not isinstance(tag, str) or not isinstance(assets, list):
-+        return ""
-+    version = f"{tag}-aarch64"
-+    if any(isinstance(asset, dict) and asset.get("name") == f"{version}.tar.gz" for asset in assets):
-+        return version
-+    return ""
+-def read_lg_dist_versions_from_var(var_path: str) -> dict[str, str]:
+-    """Read Proton/Wine LG dist versions from scripts/var."""
++def read_dist_versions_from_var(var_path: str) -> dict[str, str]:
++    """Read pinned Proton dist versions from scripts/var."""
+     if not os.path.exists(var_path):
+         return {}
+ 
+@@ -25,21 +22,33 @@ def read_lg_dist_versions_from_var(var_path: str) -> dict[str, str]:
+         with open(var_path, encoding="utf-8") as var_file:
+             for line in var_file:
+                 line_stripped = line.strip()
+-                for wine_alias, version_key in LG_WINE_ALIASES:
++                for wine_alias, version_key in WINE_ALIASES:
+                     prefix = f"export {version_key}="
+                     if line_stripped.startswith(prefix):
+                         value = line_stripped[len(prefix):].strip().strip('"\'')
+                         if value:
+                             versions[wine_alias] = value
+     except OSError as exc:
+-        logger.warning("Failed to read LG versions from %s: %s", var_path, exc)
++        logger.warning("Failed to read pinned runner versions from %s: %s", var_path, exc)
+ 
+     return versions
+ 
+ 
+-def resolve_lg_wine_alias(wine_version: str, env_vars: dict[str, str]) -> str:
+-    for wine_alias, version_key in LG_WINE_ALIASES:
+-        if wine_version == wine_alias:
++def canonical_wine_alias(wine_version: str) -> str:
++    name = wine_version.upper()
++    if '/' not in name and (
++        name in ('PROTON_GE', 'PROTON_LG', 'WINE_LG')
++        or name.startswith(('PROTON_LG_', 'WINE_LG_'))
++        or (name.startswith('WINE_') and name.endswith('_LG'))
++    ):
++        return 'PROTON_GE'
++    return wine_version
 +
 +
- def _epic_manifest_fields(manifest: dict[str, Any]) -> tuple[str, str, str]:
-     install_location = str(manifest.get("InstallLocation", ""))
-     launch_executable = str(manifest.get("LaunchExecutable", ""))
-@@ -39,6 +52,8 @@ def parse_args() -> argparse.Namespace:
-     wine_parser = subparsers.add_parser("wine-url")
-     wine_parser.add_argument("version")
++def resolve_wine_alias(wine_version: str, env_vars: dict[str, str]) -> str:
++    canonical = canonical_wine_alias(wine_version)
++    for wine_alias, version_key in WINE_ALIASES:
++        if canonical == wine_alias:
+             return env_vars.get(version_key, wine_version)
  
-+    subparsers.add_parser("droiddeck-proton-version")
-+
-     epic_parser = subparsers.add_parser("epic-manifest")
-     epic_parser.add_argument("manifest_path")
+     return wine_version
+@@ -50,14 +59,14 @@ def is_unsupported_lg_wine(version: str) -> bool:
+     if platform.machine().lower() not in ('aarch64', 'arm64'):
+         return False
+     name = os.path.basename(version.rstrip(os.sep)).upper().replace('-', '_')
+-    return any(name == alias or name.startswith(f'{alias}_') for alias, _ in LG_WINE_ALIASES)
++    return any(name == alias or name.startswith(f'{alias}_') for alias in ('PROTON_LG', 'WINE_LG'))
  
-@@ -52,6 +67,10 @@ def main() -> int:
-             metadata = orjson.loads(sys.stdin.buffer.read())
-             sys.stdout.write(_wine_url(metadata, args.version))
-             return 0
-+        if args.command == "droiddeck-proton-version":
-+            release = orjson.loads(sys.stdin.buffer.read())
-+            sys.stdout.write(_droiddeck_proton_version(release))
-+            return 0
-         if args.command == "epic-manifest":
-             fields = _epic_manifest_fields(_load_json_file(args.manifest_path))
-             sys.stdout.write("\t".join(fields))
+ 
+ def get_available_wine_options(
+     portproton_path: str,
+     system_wine_label: str = "",
+     steam_only: bool = False,
+-    include_lg_aliases: bool = False
++    include_wine_aliases: bool = False
+ ) -> list[str]:
+     dist_dir = os.path.join(portproton_path, "data", "dist")
+     options = []
+@@ -71,8 +80,8 @@ def get_available_wine_options(
+     scripts_path = get_portproton_scripts_path()
+     if scripts_path:
+         var_path = os.path.join(scripts_path, "var")
+-        for wine_alias, version in read_lg_dist_versions_from_var(var_path).items():
+-            if include_lg_aliases and wine_alias not in options:
++        for wine_alias, version in read_dist_versions_from_var(var_path).items():
++            if include_wine_aliases and wine_alias not in options:
+                 options.append(wine_alias)
+             if version not in options:
+                 options.append(version)
 diff --git a/portprotonqt/tabs/control_hints.py b/portprotonqt/tabs/control_hints.py
 --- a/portprotonqt/tabs/control_hints.py
 +++ b/portprotonqt/tabs/control_hints.py
@@ -2620,6 +2951,44 @@ diff --git a/portprotonqt/tabs/settings_tab.py b/portprotonqt/tabs/settings_tab.
          self.autoDownloadPPDBTitle.setText(
              _("Auto download PPDB from") + " linux-gaming.ru"
          )
+diff --git a/portprotonqt/tabs/wine_tab.py b/portprotonqt/tabs/wine_tab.py
+index 947c5518..e6778beb 100644
+--- a/portprotonqt/tabs/wine_tab.py
++++ b/portprotonqt/tabs/wine_tab.py
+@@ -27,9 +27,10 @@ from portprotonqt.logger import get_logger
+ from portprotonqt.portproton_api import get_user_conf_setting
+ from portprotonqt.scripts_utils.prefix_backup import is_legacy_squashfs_backup
+ from portprotonqt.settings_manager import (
+-    LG_WINE_ALIASES,
++    canonical_wine_alias,
+     get_available_prefix_options,
+     get_available_wine_options,
++    is_unsupported_lg_wine,
+ )
+ 
+ logger = get_logger(__name__)
+@@ -68,7 +69,7 @@ class MainWindowWineTabMixin(_MainWindowTypingBase):
+         formLayout.setSpacing(self.theme.wineSettingsSetSpacing)
+         formLayout.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+ 
+-        self.wine_versions = get_available_wine_options(self.portproton_location)
++        self.wine_versions = get_available_wine_options(self.portproton_location, include_wine_aliases=True)
+         self.wineCombo = CustomComboBox(theme=self.theme)
+         self.wineCombo.view().window().setWindowFlags(
+             Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
+@@ -86,7 +87,11 @@ class MainWindowWineTabMixin(_MainWindowTypingBase):
+         if self.wine_versions:
+             self.wineCombo.setCurrentIndex(0)
+         default_wine = get_user_conf_setting('PW_DEFAULT_WINE_USE')
+-        if default_wine and default_wine not in dict(LG_WINE_ALIASES):
++        if default_wine:
++            default_wine = canonical_wine_alias(default_wine)
++        if not default_wine or is_unsupported_lg_wine(default_wine):
++            default_wine = "PROTON_GE" if "PROTON_GE" in self.wine_versions else ""
++        if default_wine:
+             if self.wineCombo.findText(default_wine) == -1:
+                 self.wineCombo.addItem(default_wine)
+             self.wineCombo.setCurrentText(default_wine)
 diff --git a/portprotonqt/tabs/workers.py b/portprotonqt/tabs/workers.py
 --- a/portprotonqt/tabs/workers.py
 +++ b/portprotonqt/tabs/workers.py
@@ -2674,30 +3043,90 @@ diff --git a/tests/test_appimage_updater.py b/tests/test_appimage_updater.py
  
      assert config.get_auto_appimage_updates() is False
  
-diff --git a/tests/test_json_tools.py b/tests/test_json_tools.py
---- a/tests/test_json_tools.py
-+++ b/tests/test_json_tools.py
-@@ -26,6 +26,16 @@ def test_wine_url_ignores_unexpected_metadata() -> None:
-     assert json_tools._wine_url(metadata, "missing") == ""
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index 3103ba12..11a08c5b 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -642,16 +642,17 @@ def test_export_custom_artwork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
+     assert metadata["playtime_seconds"] == 42
  
  
-+def test_droiddeck_proton_version_requires_arm64_archive() -> None:
-+    release = {"tag_name": "DroidDeck-Proton-99-10", "assets": [
-+        {"name": "DroidDeck-Proton-99-10-x86_64.tar.gz"},
-+        {"name": "DroidDeck-Proton-99-10-aarch64.sha512sum"},
-+    ]}
-+    assert json_tools._droiddeck_proton_version(release) == ""
-+    release["assets"].append({"name": "DroidDeck-Proton-99-10-aarch64.tar.gz"})
-+    assert json_tools._droiddeck_proton_version(release) == "DroidDeck-Proton-99-10-aarch64"
-+
-+
- def test_epic_manifest_fields_reads_launcher_values(tmp_path: Path) -> None:
-     manifest_path = tmp_path / "game.item"
-     manifest_path.write_bytes(orjson.dumps({
+-def test_export_runtime(tmp_path: Path) -> None:
++@pytest.mark.parametrize("alias", ["PROTON_GE", "PROTON_LG", "wine_lg", "WINE_LG_9-12-2", "WINE_TEST_LG"])
++def test_export_runtime(tmp_path: Path, alias: str) -> None:
+     from portprotonqt.cli import _get_game_runtime
+ 
+     executable = str(tmp_path / "Game.exe")
+     Path(f"{executable}.ppdb").write_text(
+-        'export PW_WINE_USE="PROTON_LG"\nexport PW_PREFIX_NAME="GAME"\n'
++        f'export PW_WINE_USE="{alias}"\nexport PW_PREFIX_NAME="GAME"\n'
+     )
+     runner = tmp_path / "data/dist/PROTON_TEST"
+     runner.mkdir(parents=True)
+-    runtime = _get_game_runtime(tmp_path, executable, {"PW_PROTON_LG_VER": "PROTON_TEST"}, {})
++    runtime = _get_game_runtime(tmp_path, executable, {"PW_PROTON_GE_VER": "PROTON_TEST"}, {})
+     assert runtime["runner"] == "PROTON_TEST"
+     assert "runner_version" not in runtime
+     assert runtime["runner_path"] == str(runner)
+diff --git a/tests/test_compatibility_report.py b/tests/test_compatibility_report.py
+index 3f99dbed..1f428694 100644
+--- a/tests/test_compatibility_report.py
++++ b/tests/test_compatibility_report.py
+@@ -402,25 +402,6 @@ def test_dotnet_suggestion_uses_dedicated_prefix() -> None:
+     assert "Use the DOTNET prefix." not in dotnet_suggestions
+ 
+ 
+-def test_installer_suggestion_uses_wine_lg() -> None:
+-    findings = {"Installer": ["NSIS", "Inno Setup"]}
+-    default_suggestions = compatibility._compatibility_suggestions(
+-        findings,
+-        "None",
+-        "",
+-        {"PW_WINE_USE": "PROTON_LG"},
+-    )
+-    wine_lg_suggestions = compatibility._compatibility_suggestions(
+-        findings,
+-        "None",
+-        "",
+-        {"PW_WINE_USE": "WINE_LG_11-10"},
+-    )
+-
+-    assert "Use WINE_LG for installers." in default_suggestions
+-    assert "Use WINE_LG for installers." not in wine_lg_suggestions
+-
+-
+ def test_directx_12_does_not_suggest_enabling_vkd3d() -> None:
+     suggestions = compatibility._compatibility_suggestions(
+         {"Engines": ["Unreal"]},
+diff --git a/tests/test_debug_env_utils.py b/tests/test_debug_env_utils.py
+index 36cdcd3d..8bbc1e5b 100644
+--- a/tests/test_debug_env_utils.py
++++ b/tests/test_debug_env_utils.py
+@@ -63,15 +63,15 @@ def test_get_vulkan_use_info_includes_d7vk(monkeypatch: Any) -> None:
+     )
+ 
+ 
+-def test_get_wine_version_resolves_lg_alias(monkeypatch: Any) -> None:
++def test_get_wine_version_resolves_ge_alias(monkeypatch: Any) -> None:
+     env_vars = {
+-        "PW_WINE_USE": "PROTON_LG",
+-        "PW_PROTON_LG_VER": "PROTON_LG_10-30",
++        "PW_WINE_USE": "PROTON_GE",
++        "PW_PROTON_GE_VER": "GE-Proton11-16-aarch64",
+     }
+ 
+     monkeypatch.setattr(env_utils, "get_portproton_env", lambda _exe_path: env_vars)
+ 
+-    assert env_utils.get_wine_version("") == "PROTON_LG_10-30"
++    assert env_utils.get_wine_version("") == "GE-Proton11-16-aarch64"
+ 
+ 
+ def test_get_wine_version_normalizes_absolute_dist(monkeypatch: Any) -> None:
 diff --git a/tests/test_portproton_scripts.py b/tests/test_portproton_scripts.py
+index 1833b5d3..b4da4dde 100644
 --- a/tests/test_portproton_scripts.py
 +++ b/tests/test_portproton_scripts.py
-@@ -2,11 +2,54 @@
+@@ -2,11 +2,65 @@
  import os
  import shutil
  import subprocess
@@ -2707,12 +3136,13 @@ diff --git a/tests/test_portproton_scripts.py b/tests/test_portproton_scripts.py
  from pytest import mark, skip
  
  
-+def test_android_default_droiddeck_proton_download(tmp_path: Path) -> None:
++def test_android_default_ge_proton_download(tmp_path: Path) -> None:
 +    scripts = Path("build-aux/share/portproton/scripts")
 +    helper = (scripts / "functions_helper").read_text()
 +    downloader = "gui_proton_downloader () {" + helper.split("gui_proton_downloader () {", 1)[1].split(
 +        "export -f gui_proton_downloader", 1,
 +    )[0]
++    resolver = helper[helper.index("pw_resolve_wine_alias () {"):helper.index("init_wine_ver () {")]
 +    result = subprocess.run(
 +        ["bash", "-c", '''
 +check_variables () { [[ -n ${!1} ]] || export "$1=$2"; }
@@ -2721,30 +3151,40 @@ diff --git a/tests/test_portproton_scripts.py b/tests/test_portproton_scripts.py
 +print_info () { :; }
 +fatal () { echo "$*" >&2; exit 1; }
 +curl () {
-+    [[ ${*: -1} == https://api.github.com/repos/Droid-Deck/DroidDeck-Proton/releases/latest ]] || exit 1
-+    [[ ${offline:-0} == 0 ]] || return 1
-+    echo '{"tag_name":"DroidDeck-Proton-99-10","assets":[{"name":"DroidDeck-Proton-99-10-aarch64.tar.gz"}]}'
++    [[ ${offline:-0} == 0 ]] || fatal "Installed GE-Proton should not need metadata"
++    [[ ${*: -1} == https://raw.githubusercontent.com/linux-gaming-ru/PortProtonQt-Wine-Metadata/main/wine_metadata_all.json ]] || exit 1
++    cat <<'JSON'
++{"proton_ge":[
++    {"name":"GE-Proton11-16-x86_64","url":"https://example.com/wrong-architecture.tar.gz"},
++    {"name":"GE-Proton11-16-aarch64","url":"https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-16/GE-Proton11-16-aarch64.tar.gz"}
++]}
++JSON
 +}
 +python_module () { local module="$1"; shift; "$python" -m "portprotonqt.scripts_utils.$module" "$@"; }
-+edit_db_from_gui () { fatal "Default runner must not be pinned to the downloaded version"; }
 +try_download () { printf '%s\\n' "$1" "$3"; }
-+unpack () { mkdir -p "$2/$PW_WINE_USE"; }
++unpack () { mkdir -p "$2/${PW_WINE_USE^^}"; }
++edit_db_from_gui () { fatal "Resolving the default runner must not rewrite a PPDB"; }
 +source "$1"
 +python="$2"
 +PW_EXE_FILE=game.exe
-+''' + downloader + '''
-+[[ $PW_WINE_USE == DROIDDECK_PROTON ]] || exit 1
++''' + resolver + downloader + '''
++[[ $PW_WINE_USE == PROTON_GE ]] || exit 1
 +gui_proton_downloader "$PW_WINE_USE" || exit 1
-+mkdir -p "$PORT_DATA_PATH/data/dist/DROIDDECK-PROTON-99-9-AARCH64"
-+offline=1 gui_proton_downloader DROIDDECK_PROTON || exit 1
-+[[ $PW_WINE_USE == DroidDeck-Proton-99-10-aarch64 ]]
++for alias in PROTON_GE PROTON_LG wine_lg PROTON_LG_9-12 WINE_LG_9-12-2 WINE_TEST_LG; do
++    offline=1 gui_proton_downloader "$alias" || exit 1
++    [[ $PW_WINE_USE == GE-Proton11-16-aarch64 ]] || exit 1
++done
++explicit_path="$PORT_DATA_PATH/PROTON_LG"
++mkdir -p "$explicit_path"
++offline=1 gui_proton_downloader "$explicit_path" || exit 1
++[[ $PW_WINE_USE == "$explicit_path" ]]
 +''', "bash", str(scripts / "var"), sys.executable],
 +        env={"PATH": os.defpath, "PORT_DATA_PATH": str(tmp_path)},
 +        capture_output=True, text=True, check=True,
 +    )
 +    assert result.stdout.splitlines() == [
-+        "https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/"
-+        "DroidDeck-Proton-99-10/DroidDeck-Proton-99-10-aarch64.tar.gz",
++        "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/"
++        "GE-Proton11-16/GE-Proton11-16-aarch64.tar.gz",
 +        "no_mirror",
 +    ]
 +
@@ -2753,46 +3193,122 @@ diff --git a/tests/test_portproton_scripts.py b/tests/test_portproton_scripts.py
      ("0", "0", "", ""),
      ("1", "1", "", ""),
 diff --git a/tests/test_proton_manager.py b/tests/test_proton_manager.py
+index 5fe725e4..6efac163 100644
 --- a/tests/test_proton_manager.py
 +++ b/tests/test_proton_manager.py
-@@ -15,6 +15,40 @@ from portprotonqt.dialogs.wine_extractor import ExtractionThread
+@@ -15,6 +15,53 @@ from portprotonqt.dialogs.wine_extractor import ExtractionThread
  from portprotonqt.tabs import library_tab
  
  
-+def test_droiddeck_proton_source_filters_archives_for_arm64(monkeypatch: pytest.MonkeyPatch) -> None:
-+    from unittest.mock import Mock
-+    from portprotonqt.dialogs.wine_loader import load_droiddeck_proton
-+    import portprotonqt.dialogs.proton_manager as module
++@pytest.mark.parametrize("metadata_ok, droiddeck_ok", [(True, True), (False, True), (True, False), (False, False)])
++def test_wine_manager_loads_droiddeck_without_shared_metadata(monkeypatch, metadata_ok, droiddeck_ok):
++    from unittest.mock import MagicMock
++    from requests import HTTPError
++    from portprotonqt.dialogs import wine_loader
 +
-+    session = Mock()
-+    names = [
-+        "DroidDeck-Proton-11-14.6-aarch64.tar.gz",
-+        "DroidDeck-Proton-11-14.6-x86_64.tar.gz",
-+        "DroidDeck-Proton-11-14.6-aarch64.sha512sum",
-+    ]
-+    base = "https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/DroidDeck-Proton-11-14.6/"
-+    session.get.return_value.json.return_value = [{"draft": False, "assets": [
-+        {"name": name, "browser_download_url": base + name, "size": 2**20}
-+        for name in names
++    api_url = "https://api.github.com/repos/Droid-Deck/DroidDeck-Proton/releases"
++    tag = "DroidDeck-Proton-11-19.1"
++    base = f"https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/{tag}"
++    archive = f"{tag}-aarch64.tar.gz"
++    api_response = MagicMock()
++    api_response.json.return_value = [{"tag_name": tag, "assets": [
++        {"name": archive, "browser_download_url": f"{base}/{archive}", "size": 2**20},
++        {"name": f"{tag}-x86_64.tar.gz", "browser_download_url": f"{base}/{tag}-x86_64.tar.gz"},
++        {"name": f"{tag}-aarch64.sha512sum", "browser_download_url": f"{base}/{tag}-aarch64.sha512sum"},
++        {"name": f"{tag}-aarch64.tar.xz", "browser_download_url": "https://example.com/wrong.tar.xz"},
 +    ]}]
-+    entries = load_droiddeck_proton(session)
-+    assert [entry["name"] for entry in entries] == names[:2]
-+    monkeypatch.setattr(module.platform, "machine", lambda: "aarch64")
-+    assert ProtonManager.filter_entries_by_cpu_level(None, entries, "DroidDeck-Proton") == [
-+        {"name": names[0], "url": base + names[0], "size_human": "1.0 MiB"},
-+    ]
++    if not droiddeck_ok:
++        api_response.raise_for_status.side_effect = HTTPError("GitHub unavailable")
 +
++    metadata_response = MagicMock()
++    metadata_response.__enter__.return_value = metadata_response
++    metadata_response.iter_content.return_value = [b'{"proton_ge": [{"name":"GE-Proton-aarch64"}]}']
++    if not metadata_ok:
++        metadata_response.raise_for_status.side_effect = HTTPError("Metadata unavailable")
 +
-+def test_droiddeck_proton_source_is_optional() -> None:
-+    from unittest.mock import Mock
-+    from requests.exceptions import Timeout
-+    from portprotonqt.dialogs.wine_loader import load_droiddeck_proton
++    session = MagicMock()
++    session.__enter__.return_value = session
++    session.get.side_effect = lambda url, **kwargs: api_response if url == api_url else metadata_response
++    monkeypatch.setattr(wine_loader, "get_requests_session", lambda: session)
++    monkeypatch.setattr("portprotonqt.portproton_api.get_user_conf_setting", lambda _name: "GITHUB")
++    loader = wine_loader.WineLoadingThread()
++    loaded, errors = [], []
++    loader.loading_complete.connect(loaded.append)
++    loader.loading_error.connect(errors.append)
++    loader.run()
 +
-+    session = Mock()
-+    session.get.side_effect = Timeout()
-+    assert load_droiddeck_proton(session) == []
++    session.get.assert_any_call(api_url, params={"per_page": 30}, timeout=5)
++    expected = {}
++    if metadata_ok:
++        expected["proton_ge"] = [{"name": "GE-Proton-aarch64"}]
++    if droiddeck_ok:
++        expected["DroidDeck-Proton"] = [{"name": archive, "url": f"{base}/{archive}", "size_human": "1.0 MiB"}]
++    assert loaded == ([expected] if expected else [])
++    assert errors == ([] if expected else ["Metadata unavailable"])
 +
 +
  def test_nested_manager_registers_input_before_connecting_hints(monkeypatch: pytest.MonkeyPatch) -> None:
      from unittest.mock import MagicMock
      from PySide6.QtWidgets import QDialog, QPushButton
+@@ -115,8 +162,13 @@ def test_wine_tabs_hide_incompatible_sources(
+         lambda self: self.tab_widget.addTab(QWidget(), "Installed"),
+     )
+     manager = ProtonManager(theme=ThemeWrapper(load_theme("standart")))
+-    metadata = {"proton_lg": [{"name": "Proton-LG-x86_64.tar.xz"}]}
+-    expected_tabs = ["Installed"]
++    metadata = {
++        "proton_lg": [{"name": "Proton-LG-x86_64.tar.xz"}],
++        "wine_lg": [{"name": "Wine-LG-aarch64.tar.xz"}],
++        "DroidDeck-Proton": [{"name": "DroidDeck-Proton-11-19.1-aarch64.tar.gz"}],
++    }
++    assert manager.extract_version_from_name(metadata["DroidDeck-Proton"][0]["name"]) == "11-19.1"
++    expected_tabs = ["DROIDDECK-PROTON", "Installed"]
+     if has_arm_build:
+         metadata["proton_ge"] = [{"name": "GE-Proton-aarch64.tar.xz"}]
+         expected_tabs.insert(0, "PROTON_GE")
+diff --git a/tests/test_settings_search.py b/tests/test_settings_search.py
+index d1552cdf..bff7b11e 100644
+--- a/tests/test_settings_search.py
++++ b/tests/test_settings_search.py
+@@ -57,7 +57,7 @@ def test_ppdb_settings_display_decodes_escaping(monkeypatch: pytest.MonkeyPatch,
+     monkeypatch.setattr(module, "_get_numa_nodes", lambda: [])
+     dialog = MagicMock(user_conf=False, game_source="local", plugins_ver=None)
+     dialog.toggle_settings = {}
+-    dialog.lg_dist_aliases = {}
++    dialog.dist_aliases = {}
+     saved = r'\"Z:\\\\My Game\\\\game.exe\" \$HOME \`literal\`'
+     dialog.sender.return_value.readAllStandardOutput.return_value = QByteArray(f"{key}={saved}".encode())
+ 
+@@ -79,7 +79,7 @@ def test_bundled_dxvk_vkd3d_setting_is_locked_on_arm64(
+     monkeypatch.setattr(module, "_get_numa_nodes", lambda: [])
+     dialog = MagicMock(user_conf=user_conf, game_source="local", plugins_ver=None)
+     dialog.toggle_settings = {key: "Bundled DXVK/VKD3D"}
+-    dialog.lg_dist_aliases = {}
++    dialog.dist_aliases = {}
+     dialog.sender.return_value.readAllStandardOutput.return_value = QByteArray(f"{key}=0".encode())
+ 
+     module.ExeSettingsDialog.on_show_ppdb_finished(dialog, 0, QProcess.ExitStatus.NormalExit)
+@@ -135,7 +135,7 @@ def test_wine_options_exclude_lg_on_arm64(
+     from portprotonqt import config, settings_manager, steam_api
+ 
+     (tmp_path / "var").write_text(
+-        'export PW_PROTON_LG_VER="PROTON_LG_10-30"\nexport PW_WINE_LG_VER="WINE_LG_11-10"\n',
++        'export PW_PROTON_GE_VER="GE-Proton11-16-aarch64"\n',
+         encoding="utf-8",
+     )
+     dist = tmp_path / "data" / "dist"
+@@ -148,11 +148,11 @@ def test_wine_options_exclude_lg_on_arm64(
+     monkeypatch.setattr(config, "get_portproton_scripts_path", lambda: str(tmp_path))
+     monkeypatch.setattr(steam_api, "get_steam_proton_versions", lambda: [steam_lg])
+ 
+-    options = settings_manager.get_available_wine_options(str(tmp_path), include_lg_aliases=True)
++    options = settings_manager.get_available_wine_options(str(tmp_path), include_wine_aliases=True)
+ 
+-    expected = {compatible}
++    expected = {compatible, "PROTON_GE", "GE-Proton11-16-aarch64"}
+     if machine == "x86_64":
+-        expected.update({installed_lg, steam_lg, "PROTON_LG", "WINE_LG", "PROTON_LG_10-30", "WINE_LG_11-10"})
++        expected.update({installed_lg, steam_lg})
+     assert set(options) == expected
+ 
+ 
