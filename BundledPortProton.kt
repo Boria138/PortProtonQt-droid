@@ -2,6 +2,8 @@ package com.droiddeck.launcher.runtime
 
 import android.content.Context
 import java.io.File
+import com.github.luben.zstd.ZstdInputStream
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 
 internal object BundledPortProton {
     private const val NAME = "PortProtonQt"
@@ -33,17 +35,24 @@ internal object BundledPortProton {
                     tmp.delete()
                 }
             }
-            val assets = context.assets
+            val expected = mutableSetOf("launch.sh")
             for (arch in listOf("arm64x", "i386")) {
-                val files = assets.list("quest-pad/$arch").orEmpty().filter { it.endsWith(".dll") }
-                check(files.size == 6)
-                for (file in files) {
-                    val path = "quest-pad/$arch/$file"
-                    replace(File(scripts, path), assets.open(path).use { it.readBytes() })
+                for (suffix in listOf("1_1", "1_2", "1_3", "1_4", "9_1_0", "uap")) {
+                    expected.add("$arch/xinput$suffix.dll")
                 }
             }
-            val path = "quest-pad/launch.sh"
-            replace(File(scripts, path), assets.open(path).use { it.readBytes() })
+            val files = mutableMapOf<String, ByteArray>()
+            context.assets.open("packs/quest-pad.tar.zst").use { stream ->
+                TarArchiveInputStream(ZstdInputStream(stream)).use { tar ->
+                    while (true) {
+                        val entry = tar.nextEntry ?: break
+                        check(entry.isFile && expected.remove(entry.name) && entry.size in 1L..1048576L)
+                        files[entry.name] = tar.readBytes().also { check(it.size.toLong() == entry.size) }
+                    }
+                }
+            }
+            check(expected.isEmpty())
+            for ((name, bytes) in files) replace(File(scripts, "quest-pad/$name"), bytes)
             if (hook !in original) replace(helper, original.replaceFirst(anchor, "$hook\n$anchor").toByteArray())
             android.util.Log.i("QuestPad", "Wine controller support prepared")
         }.onFailure { android.util.Log.w("QuestPad", "Keeping standard Wine controller support", it) }

@@ -28,7 +28,7 @@ git -C "$checkout" submodule update --init --recursive --jobs 4
 PPQT_GPU_VARIANT="$variant" python3 "$root/apply-android-overlay.py" "$checkout"
 
 # Build from the same pinned DroidDeck revision as the Android ring writer.
-pads="$checkout/app/src/main/assets/quest-pad"
+pads="$checkout/quest-pad"
 bash "$checkout/tools/bionic-runtime/dd-directcontroller/build.sh" dlls "$pads"
 install -m 644 "$root/quest/launch.sh" "$pads/launch.sh"
 

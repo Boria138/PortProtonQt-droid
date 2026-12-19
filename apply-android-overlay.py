@@ -57,6 +57,11 @@ def apply(root: Path) -> None:
     replace(packs, 'pack powervr "$repo/app/src/main/assets/hybris" runtime.tzst version.txt\n',
             'pack powervr "$repo/app/src/main/assets/hybris" runtime.tzst version.txt\n'
             'pack dirt "$linuxfs/droiddeck-dirt" ws2_32.dll\n')
+    # Keep PE binaries outside Android assets. Use DroidDeck's deterministic
+    # pack builder, Gradle staging and APK digest validation on both GPUs.
+    with packs.open("a") as script:
+        script.write('\npack quest-pad "$repo/quest-pad" launch.sh '
+                     '{arm64x,i386}/{xinput1_1,xinput1_2,xinput1_3,xinput1_4,xinput9_1_0,xinputuap}.dll\n')
     manifest = root / "tools/release/runtime_inputs.py"
     cut(manifest, "    paths += ['assets/linuxfs/usr/local/lib/droiddeck-comet/", "    paths += ['assets/linuxfs/' + name for name in\n")
     replace(manifest, "    paths += ['assets/hybris/runtime.tzst', 'assets/hybris/version.txt']",
@@ -64,7 +69,7 @@ def apply(root: Path) -> None:
             "              'assets/linuxfs/usr/local/lib/droiddeck-dirt/ws2_32.dll']")
     replace(manifest,
             "PACK_NAMES = ['proot', 'directaudio', 'tracking', 'xbox', 'comet', 'butler', 'powervr', 'ubisoft', 'rockstar', 'dirt', 'epic']",
-            "PACK_NAMES = ['proot', 'directaudio', 'powervr', 'dirt']")
+            "PACK_NAMES = ['proot', 'directaudio', 'powervr', 'dirt', 'quest-pad']")
     replace(manifest,
             "    packs = {name: pack_digests(root, name) for name in PACK_NAMES\n"
             "             if name not in ('ubisoft', 'rockstar', 'dirt', 'epic') or (root / PACKS / (name + '.tar.zst')).is_file()}",
