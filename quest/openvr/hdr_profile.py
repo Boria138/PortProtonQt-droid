@@ -4,7 +4,10 @@ from pathlib import Path
 if len(sys.argv)!=3 or not __debug__:
  raise SystemExit("usage: python hdr_profile.py GAME_DIR NEW_ASSET_FILE (requires assertions)")
 root=sys.argv[1]
-src=Path(root)/"ComeCloser_Data/globalgamemanagers.assets"
+data_dirs=[p for p in Path(root).glob("*_Data") if p.is_dir()]
+if len(data_dirs)!=1:
+ raise SystemExit("Expected one Unity *_Data directory in GAME_DIR")
+src=data_dirs[0]/"globalgamemanagers.assets"
 dest=Path(sys.argv[2])
 with src.open("rb") as f:
  if hashlib.file_digest(f,"sha256").hexdigest()!="a0de7efeb22f8a59a603ec5be1d465fe165994e69ab6692f4d8530aaa17b044d":
@@ -12,7 +15,7 @@ with src.open("rb") as f:
 
 t=TypeTreeGenerator('2022.3.62f2')
 t.load_local_game(root)
-e=UnityPy.load(root+'/ComeCloser_Data/globalgamemanagers.assets')
+e=UnityPy.load(str(src))
 e.typetree_generator=t
 for i in [4554,4555,4553]:
  o=e.file.objects[i]
