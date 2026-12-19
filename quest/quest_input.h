@@ -156,3 +156,24 @@ struct QuestScreen {
         pressed = down;
     }
 };
+
+struct QuestGamepad {
+    int mask = 0;
+    float x[2]{}, y[2]{}, trigger[2]{};
+
+    static float axis(float value) {
+        float magnitude = std::clamp((std::abs(value)-.15f)/.85f,0.f,1.f);
+        return std::copysign(magnitude,value);
+    }
+
+    void hand(int i, bool primary, bool secondary, bool stick, float horizontal, float vertical,
+              float pull, float squeeze) {
+        if (primary) mask |= 1 << (i ? 0 : 2);
+        if (secondary) mask |= 1 << (i ? 1 : 3);
+        if (squeeze >= .55f) mask |= 1 << (4+i);
+        if (stick) mask |= 1 << (8+i);
+        x[i] = axis(horizontal);
+        y[i] = -axis(vertical);
+        trigger[i] = pull < .04f ? 0.f : std::min(pull,1.f);
+    }
+};

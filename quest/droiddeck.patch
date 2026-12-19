@@ -20,7 +20,7 @@ index 28ad326..2fc15ce 100644
          <uses-native-library android:name="libopenxr.google.so" android:required="false" />
          <activity android:name=".AndroidXrActivity" android:exported="false"
 diff --git a/app/src/main/cpp/questxr/quest_xr.cpp b/app/src/main/cpp/questxr/quest_xr.cpp
-index 7f0237b..e7f2340 100644
+index 7f0237b..89f2282 100644
 --- a/app/src/main/cpp/questxr/quest_xr.cpp
 +++ b/app/src/main/cpp/questxr/quest_xr.cpp
 @@ -31,6 +31,7 @@
@@ -49,7 +49,7 @@ index 7f0237b..e7f2340 100644
              0LL, steamvrState, (unsigned long long)(receiver_.Received() + gpuFrames_.Received()),
              (unsigned long long)(receiver_.Rejected() + gpuFrames_.Rejected()),
              (unsigned long long)uploadedFrames_, (unsigned long long)sourceHeader_.frame_id,
-@@ -178,6 +179,12 @@ private:
+@@ -178,6 +179,16 @@ private:
      SurfaceLayer layers_[DROIDDECK_XR_HOST_LAYERS];
      DroidDeckXrHostState hostState_{};
      DroidDeckXrHostControl hostControl_{};
@@ -57,18 +57,26 @@ index 7f0237b..e7f2340 100644
 +    QuestScreen screen_;
 +    XrAction aimAction_ = XR_NULL_HANDLE;
 +    XrSpace aimSpaces_[2]{};
-+    bool cinema_ = false;
++    bool cinema_ = false, gamepad_ = false;
++    jmethodID padCallback_ = nullptr;
++    XrTime menuPulseUntil_ = 0;
++    int menuMask_ = 0;
++    bool menuHeld_ = false;
 +    jmethodID pointerCallback_ = nullptr;
      bool hostBuffers_ = false;
      jmethodID hostFrameCallback_ = nullptr;
      uint64_t hostPulse_[2]{};
-@@ -323,11 +330,15 @@ private:
+@@ -323,11 +334,19 @@ private:
          jstring extra = env_->NewStringUTF("frame_verify");
          verifyPixels_ = env_->CallBooleanMethod(intent, getBoolean, extra, JNI_FALSE);
          env_->DeleteLocalRef(extra);
 +        extra = env_->NewStringUTF("ppqt_screen");
 +        cinema_ = env_->CallBooleanMethod(intent, getBoolean, extra, JNI_FALSE);
 +        env_->DeleteLocalRef(extra);
++        extra = env_->NewStringUTF("ppqt_pad");
++        gamepad_ = cinema_ && env_->CallBooleanMethod(intent, getBoolean, extra, JNI_FALSE);
++        env_->DeleteLocalRef(extra);
++        if (gamepad_) padCallback_ = env_->GetMethodID(activityClass, "onQuestPad", "(IFFFFFF)V");
 +        if (cinema_) pointerCallback_ = env_->GetMethodID(activityClass, "onQuestPointer", "(III)V");
          activeCallback_ = env_->GetMethodID(activityClass, "onXrActive", "(Z)V");
          frameCallback_ = env_->GetMethodID(activityClass, "onXrFrame", "(J)V");
@@ -79,7 +87,7 @@ index 7f0237b..e7f2340 100644
          jmethodID hostBuffersCallback = hostFrameCallback_ ?
              env_->GetMethodID(activityClass, "onXrHostBuffers", "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)V") : nullptr;
          if (env_->ExceptionCheck()) { env_->ExceptionClear(); hostFrameCallback_ = nullptr; hostBuffersCallback = nullptr; }
-@@ -344,6 +355,8 @@ private:
+@@ -344,6 +363,8 @@ private:
          std::vector<XrExtensionProperties> extensions(count, {XR_TYPE_EXTENSION_PROPERTIES});
          check(xrEnumerateInstanceExtensionProperties(nullptr, count, &count, extensions.data()), "extensions");
          for (const auto &extension : extensions) {
@@ -88,7 +96,7 @@ index 7f0237b..e7f2340 100644
              if (!std::strcmp(extension.extensionName, XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME))
                  timespecSupported_ = true;
              if (!std::strcmp(extension.extensionName, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME))
-@@ -359,6 +372,10 @@ private:
+@@ -359,6 +380,10 @@ private:
          // panels need the layout flag to flip it.
          surfaceSupported_ = surfaceSupported_ && imageLayoutSupported_;
          std::vector<const char *> enabled{XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME, XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME};
@@ -99,7 +107,7 @@ index 7f0237b..e7f2340 100644
          if (timespecSupported_) enabled.push_back(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
          if (performanceSupported_) enabled.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
          if (surfaceSupported_) enabled.push_back(XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME);
-@@ -428,18 +445,24 @@ private:
+@@ -428,18 +453,24 @@ private:
          reference.poseInReferenceSpace.position.y = 0;
          check(xrCreateReferenceSpace(session_, &reference, &view_), "view space");
          initializeActions();
@@ -130,7 +138,7 @@ index 7f0237b..e7f2340 100644
              jobject state = env_->NewDirectByteBuffer(&hostState_, sizeof(hostState_));
              jobject control = env_->NewDirectByteBuffer(&hostControl_, sizeof(hostControl_));
              env_->CallVoidMethod(app_->activity->clazz, hostBuffersCallback, state, control);
-@@ -461,6 +484,7 @@ private:
+@@ -461,6 +492,7 @@ private:
              info.actionType = type; info.countSubactionPaths = 2; info.subactionPaths = hands_;
              check(xrCreateAction(actions_, &info, handle), "create action");
          };
@@ -138,7 +146,7 @@ index 7f0237b..e7f2340 100644
          action("grip_pose", XR_ACTION_TYPE_POSE_INPUT, &grip_);
          action("trigger", XR_ACTION_TYPE_FLOAT_INPUT, &trigger_);
          action("squeeze", XR_ACTION_TYPE_FLOAT_INPUT, &squeeze_);
-@@ -478,6 +502,7 @@ private:
+@@ -478,6 +510,7 @@ private:
          std::vector<XrActionSuggestedBinding> bindings;
          for (const char *hand : {"left", "right"}) {
              std::string root = std::string("/user/hand/") + hand;
@@ -146,7 +154,7 @@ index 7f0237b..e7f2340 100644
              bindings.push_back({grip_, path((root + "/input/grip/pose").c_str())});
              bindings.push_back({trigger_, path((root + "/input/trigger/value").c_str())});
              bindings.push_back({triggerTouch_, path((root + "/input/trigger/touch").c_str())});
-@@ -504,6 +529,10 @@ private:
+@@ -504,6 +537,10 @@ private:
              XrActionSpaceCreateInfo space{XR_TYPE_ACTION_SPACE_CREATE_INFO};
              space.action = grip_; space.subactionPath = hands_[hand]; space.poseInActionSpace.orientation.w = 1;
              check(xrCreateActionSpace(session_, &space, &handSpaces_[hand]), "controller space");
@@ -157,7 +165,7 @@ index 7f0237b..e7f2340 100644
          }
      }
  
-@@ -607,8 +636,89 @@ private:
+@@ -607,8 +644,112 @@ private:
          __atomic_store_n(&tracking_->seq, (sequence | 1u) + 1u, __ATOMIC_RELEASE);
      }
  
@@ -192,11 +200,34 @@ index 7f0237b..e7f2340 100644
 +        if (!screen_.placed && (head_.locationFlags & validPose) == validPose) screen_.place(head_.pose);
 +        bool exit = handActive_[0] && (handsInput_.optical[0] ? inputs_[0].squeeze > .85f :
 +                    (inputs_[0].buttons & DROIDDECK_XR_MENU_CLICK) != 0);
++        if (gamepad_) {
++            bool menu = exit && !handsInput_.optical[0];
++            if (menuHeld_ && !menu && handActive_[0] && !handsInput_.optical[0] &&
++                screen_.exitStart && time - screen_.exitStart < 1200000000LL) {
++                menuMask_ = inputs_[0].squeeze >= .55f ? 1 << 6 : 1 << 7;
++                menuPulseUntil_ = time + 90000000LL;
++            }
++            menuHeld_ = menu;
++        }
 +        if (!exit) screen_.exitStart = 0;
 +        else if (!screen_.exitStart) screen_.exitStart = time;
 +        else if (time - screen_.exitStart > 1200000000LL) {
 +            screen_.release(pointer());
 +            ANativeActivity_finish(app_->activity);
++            return;
++        }
++        if (gamepad_) {
++            QuestGamepad pad;
++            for (int i = 0; i < 2; ++i) {
++                if (!handActive_[i] || handsInput_.optical[i]) continue;
++                const auto &h = inputs_[i];
++                pad.hand(i, h.buttons & DROIDDECK_XR_PRIMARY_CLICK, h.buttons & DROIDDECK_XR_SECONDARY_CLICK,
++                    h.buttons & DROIDDECK_XR_STICK_CLICK, h.stick[0], h.stick[1], h.trigger, h.squeeze);
++            }
++            if (time < menuPulseUntil_ && handActive_[0]) pad.mask |= menuMask_;
++            env_->CallVoidMethod(app_->activity->clazz, padCallback_, pad.mask, pad.x[0], pad.y[0],
++                pad.x[1], pad.y[1], pad.trigger[0], pad.trigger[1]);
++            if (env_->ExceptionCheck()) { env_->ExceptionClear(); throw std::runtime_error("Quest pad callback failed"); }
 +            return;
 +        }
 +        if (!screen_.placed) return;
@@ -247,7 +278,7 @@ index 7f0237b..e7f2340 100644
          env_->CallVoidMethod(app_->activity->clazz, activeCallback_, static_cast<jboolean>(attach));
          if (env_->ExceptionCheck()) {
              env_->ExceptionDescribe(); env_->ExceptionClear(); throw std::runtime_error("Guest XR handshake failed");
-@@ -629,7 +739,7 @@ private:
+@@ -629,7 +770,7 @@ private:
              const auto &pulse = packet.hands[hand];
              if (pulse.id == lastPulse_[hand]) continue;
              lastPulse_[hand] = pulse.id;
@@ -256,7 +287,7 @@ index 7f0237b..e7f2340 100644
                  || pulse.duration_ns < 1000000 || pulse.duration_ns > 1000000000
                  || !std::isfinite(pulse.amplitude) || pulse.amplitude < 0 || pulse.amplitude > 1
                  || !std::isfinite(pulse.frequency) || pulse.frequency < 0) continue;
-@@ -764,7 +874,7 @@ private:
+@@ -764,7 +905,7 @@ private:
                      check(xrBeginSession(session_, &begin), "xrBeginSession"); running_ = true;
                      // Meta's clock governor scales clocks by the DroidDeck process's overall load and cannot see
                      // SteamVR missing refreshes inside the guest; holding the top level kept it at 72 Hz.
@@ -265,7 +296,7 @@ index 7f0237b..e7f2340 100644
                          for (auto domain : {XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_DOMAIN_GPU_EXT}) {
                              XrResult request = setPerformance_(session_, domain, XR_PERF_SETTINGS_LEVEL_BOOST_EXT);
                              if (XR_FAILED(request)) request = setPerformance_(session_, domain, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
-@@ -827,6 +937,8 @@ private:
+@@ -827,6 +968,8 @@ private:
                  }
              }
          } else handActive_[0] = handActive_[1] = false;
@@ -274,7 +305,7 @@ index 7f0237b..e7f2340 100644
          pollHaptics();
          XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO}; locate.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
          locate.displayTime = frameState.predictedDisplayTime; locate.space = world_;
-@@ -844,7 +956,7 @@ private:
+@@ -844,7 +987,7 @@ private:
          const bool viewsValid = frameState.shouldRender && count == 2 &&
              (viewState.viewStateFlags & (XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT))
              == (XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT);
@@ -283,7 +314,7 @@ index 7f0237b..e7f2340 100644
          if (valid) for (int eye = 0; eye < 2; eye++) {
              auto source = xr_frame_view(sourceHeader_, eye);
              views[eye].pose.orientation = {source.orientation[0], source.orientation[1], source.orientation[2], source.orientation[3]};
-@@ -855,7 +967,7 @@ private:
+@@ -855,7 +998,7 @@ private:
          std::vector<XrCompositionLayerImageLayoutFB> layouts;
          if (viewsValid) collectQuads(quads, layouts);
          const bool uiOnly = !valid && viewsValid && !quads.empty();
@@ -292,7 +323,7 @@ index 7f0237b..e7f2340 100644
          const std::string capture = captureRequest();
          bool captured = valid;
          if (!capture.empty() && valid)
-@@ -906,9 +1018,11 @@ private:
+@@ -906,9 +1049,11 @@ private:
          end.layerCount = (uint32_t)layers.size(); end.layers = layers.data();
          check(xrEndFrame(session_, &end), "xrEndFrame");
          if (!capture.empty()) captureResult(capture, captured, valid, projection, frameState.predictedDisplayTime);
@@ -305,7 +336,7 @@ index 7f0237b..e7f2340 100644
              __android_log_print(ANDROID_LOG_INFO, "DroidDeckXR", "frames=%llu rendered=%llu head=%llu hands=%d,%d period=%lld layers=%d",
                  (unsigned long long)frames_, (unsigned long long)rendered_, (unsigned long long)head_.locationFlags,
                  handActive_[0], handActive_[1], (long long)period_, visibleLayers_);
-@@ -917,6 +1031,19 @@ private:
+@@ -917,6 +1062,19 @@ private:
  
      // Android surfaces are stored top row first, while OpenXR samples images bottom row first.
      void collectQuads(std::vector<XrCompositionLayerQuad> &quads, std::vector<XrCompositionLayerImageLayoutFB> &layouts) {
@@ -325,7 +356,7 @@ index 7f0237b..e7f2340 100644
          if (!hostBuffers_) return;
          quads.reserve(DROIDDECK_XR_HOST_LAYERS);
          layouts.reserve(DROIDDECK_XR_HOST_LAYERS);
-@@ -982,7 +1109,7 @@ private:
+@@ -982,7 +1140,7 @@ private:
          for (int hand = 0; hand < 2; hand++) {
              auto &out = hostState_.hands[hand];
              out.grip = posePacket(handLocations_[hand].pose, handLocations_[hand].locationFlags);
@@ -334,7 +365,7 @@ index 7f0237b..e7f2340 100644
              out.trigger = inputs_[hand].trigger; out.squeeze = inputs_[hand].squeeze;
              out.stick[0] = inputs_[hand].stick[0]; out.stick[1] = inputs_[hand].stick[1];
              out.buttons = inputs_[hand].buttons;
-@@ -1005,7 +1132,7 @@ private:
+@@ -1005,7 +1163,7 @@ private:
              const auto &pulse = control.haptic;
              if (pulse.id == hostPulse_[hand]) continue;
              hostPulse_[hand] = pulse.id;
@@ -343,7 +374,7 @@ index 7f0237b..e7f2340 100644
                  || pulse.duration_ns < 1000000 || pulse.duration_ns > 1000000000
                  || !std::isfinite(pulse.amplitude) || pulse.amplitude < 0 || pulse.amplitude > 1
                  || !std::isfinite(pulse.frequency) || pulse.frequency < 0) continue;
-@@ -1038,6 +1165,8 @@ private:
+@@ -1038,6 +1196,8 @@ private:
          if (env_) for (int index = 0; index < DROIDDECK_XR_HOST_LAYERS; index++) destroyLayer(env_, index);
          for (auto &eye : eyes_) if (eye.swapchain) xrDestroySwapchain(eye.swapchain);
          for (auto &eye : overlayEyes_) if (eye.swapchain) xrDestroySwapchain(eye.swapchain);
@@ -353,14 +384,111 @@ index 7f0237b..e7f2340 100644
          if (view_) xrDestroySpace(view_); if (world_) xrDestroySpace(world_);
          if (session_) xrDestroySession(session_);
 diff --git a/app/src/main/java/com/droiddeck/launcher/QuestXrActivity.kt b/app/src/main/java/com/droiddeck/launcher/QuestXrActivity.kt
-index 9a6db04..6990fb7 100644
+index 9a6db04..452009c 100644
 --- a/app/src/main/java/com/droiddeck/launcher/QuestXrActivity.kt
 +++ b/app/src/main/java/com/droiddeck/launcher/QuestXrActivity.kt
-@@ -15,6 +15,83 @@ import com.droiddeck.launcher.wayland.CompositorHost
+@@ -1,6 +1,11 @@
+ package com.droiddeck.launcher
+ 
+ import android.app.NativeActivity
++import android.view.KeyEvent
++import android.view.MotionEvent
++import com.droiddeck.launcher.input.PadBridge
++import com.droiddeck.launcher.input.InputRole
++import com.droiddeck.launcher.input.PadState
+ import android.os.Bundle
+ import android.os.SystemClock
+ import android.util.Log
+@@ -15,6 +20,169 @@ import com.droiddeck.launcher.wayland.CompositorHost
  import com.droiddeck.launcher.wayland.WaylandCompositor
  
  class QuestXrActivity : NativeActivity(), XrLayerSource {
 +    private var cinema = false
++    private val padOwner = Any()
++    private var padFocused = false
++    private val devices = object : android.hardware.input.InputManager.InputDeviceListener {
++        override fun onInputDeviceAdded(id: Int) { activePad()?.syncConnectedControllers() }
++        override fun onInputDeviceChanged(id: Int) { activePad()?.syncConnectedControllers() }
++        override fun onInputDeviceRemoved(id: Int) {
++            if (sessionAlive()) SessionState.padBridge?.onDeviceRemoved(id)
++        }
++    }
++    private var lastDevice = -1
++    private var touchActive = false
++
++    private fun activePad(): PadBridge? {
++        if (!cinemaActive || !padFocused || closing || !sessionAlive() || guestPaused()) return null
++        return SessionState.padBridge
++    }
++
++    override fun onWindowFocusChanged(hasFocus: Boolean) {
++        super.onWindowFocusChanged(hasFocus)
++        padFocused = hasFocus
++        if (!cinema) return
++        if (hasFocus) enablePad() else releasePad()
++    }
++
++    private fun enablePad() {
++        activePad()?.let {
++            it.setInputEnabled(true)
++            it.syncConnectedControllers()
++            Log.i("QuestPad", "Gamepad routing enabled, physical=" + PadBridge.anyControllerConnected())
++        }
++    }
++
++    private fun releasePad() {
++        touchActive = false
++        lastDevice = -1
++        if (sessionId != null && SessionState.sessionId == sessionId) {
++            SessionState.padBridge?.let {
++                it.releaseTouch(padOwner)
++                it.releaseAll()
++            }
++        }
++    }
++
++    private fun physicalPad(id: Int): PadBridge? = activePad()?.also {
++        it.setInputEnabled(true)
++        if (lastDevice != id) {
++            lastDevice = id
++            Log.i("QuestPad", "Android controller: " + android.view.InputDevice.getDevice(id)?.name)
++        }
++    }
++
++    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
++        if (cinema && PadBridge.isControllerKeyEvent(event) &&
++            physicalPad(event.deviceId)?.onKeyEvent(event) == true) return true
++        return super.dispatchKeyEvent(event)
++    }
++
++    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
++        if (cinema && PadBridge.isControllerMotionEvent(event) &&
++            physicalPad(event.deviceId)?.onMotionEvent(event) == true) return true
++        return super.dispatchGenericMotionEvent(event)
++    }
++
++    fun onQuestPad(mask: Int, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float) {
++        runOnUiThread {
++            val bridge = activePad() ?: return@runOnUiThread
++            if (mask == 0 && lx == 0f && ly == 0f && rx == 0f && ry == 0f && lt == 0f && rt == 0f) {
++                if (touchActive) bridge.releaseTouch(padOwner)
++                touchActive = false
++                return@runOnUiThread
++            }
++            touchActive = true
++            bridge.applyTouch(padOwner, InputRole.PHYSICAL) { pad ->
++                pad.clear()
++                pad.leftX = lx
++                pad.leftY = ly
++                pad.rightX = rx
++                pad.rightY = ry
++                pad.leftTrigger = lt
++                pad.rightTrigger = rt
++                for (key in PadState.A..PadState.R3) pad.press(key, mask and (1 shl key) != 0)
++            }
++        }
++    }
++
 +    private var screen: Surface? = null
 +    private var cinemaDisplay: android.hardware.display.VirtualDisplay? = null
 +    private var cinemaWindow: android.app.Presentation? = null
@@ -405,6 +533,7 @@ index 9a6db04..6990fb7 100644
 +                    }
 +                }
 +            })
++            panel.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
 +            panel.setContentView(view)
 +            panel.window?.setBackgroundDrawableResource(android.R.color.black)
 +            panel.show()
@@ -440,7 +569,7 @@ index 9a6db04..6990fb7 100644
      private var steamVrStarted = false
      @Volatile private var closing = false
      @Volatile private var steamVrStatus = SteamVr.Status.UNAVAILABLE
-@@ -23,25 +100,33 @@ class QuestXrActivity : NativeActivity(), XrLayerSource {
+@@ -23,25 +191,38 @@ class QuestXrActivity : NativeActivity(), XrLayerSource {
          // NativeActivity opens the library itself, but the layer host's JNI methods resolve only
          // through a System.loadLibrary.
          System.loadLibrary("droiddeckxr")
@@ -448,13 +577,18 @@ index 9a6db04..6990fb7 100644
          sessionId = SessionState.sessionId
          SessionService.setXrActivityVisible(this, true)
          super.onCreate(savedInstanceState)
++        if (cinema) {
++            window.takeInputQueue(null)
++            getSystemService(android.hardware.input.InputManager::class.java)
++                .registerInputDeviceListener(devices, android.os.Handler(mainLooper))
++        }
      }
  
      fun onXrActive(active: Boolean) {
 -        XrPanels.setDrawing(active)
 +        if (!cinema) XrPanels.setDrawing(active)
 +        cinemaActive = cinema && active
-+        if (!active && cinema) runOnUiThread { detachCinema() }
++        if (!active && cinema) runOnUiThread { releasePad(); detachCinema() }
          if (active) {
              check(CompositorHost.isStarted) { "DroidDeck compositor is not running" }
              SessionService.resume(this)
@@ -466,7 +600,7 @@ index 9a6db04..6990fb7 100644
 -            check(WaylandCompositor.nativeWaitSurface(3000)) { "XR frame GPU handshake timed out" }
 +            if (cinema) {
 +                val target = checkNotNull(layerSurface(0))
-+                runOnUiThread { showCinema(target) }
++                runOnUiThread { enablePad(); showCinema(target) }
 +            } else {
 +                CompositorHost.attachXr()
 +                WaylandCompositor.nativeVsync(System.nanoTime())
@@ -479,55 +613,66 @@ index 9a6db04..6990fb7 100644
      }
  
      private fun startSteamVr() {
-@@ -130,7 +215,7 @@ class QuestXrActivity : NativeActivity(), XrLayerSource {
+@@ -130,7 +311,11 @@ class QuestXrActivity : NativeActivity(), XrLayerSource {
  
      override fun onDestroy() {
          closing = true
 -        XrPanels.detach()
-+        if (cinema) detachCinema() else XrPanels.detach()
++        if (cinema) {
++            getSystemService(android.hardware.input.InputManager::class.java).unregisterInputDeviceListener(devices)
++            releasePad()
++            detachCinema()
++        } else XrPanels.detach()
          SessionService.setXrActivityVisible(this, false)
          super.onDestroy()
      }
 diff --git a/app/src/main/java/com/droiddeck/launcher/SessionActivity.kt b/app/src/main/java/com/droiddeck/launcher/SessionActivity.kt
-index 25233ff..d29ed0d 100644
+index 25233ff..38a7ee4 100644
 --- a/app/src/main/java/com/droiddeck/launcher/SessionActivity.kt
 +++ b/app/src/main/java/com/droiddeck/launcher/SessionActivity.kt
-@@ -1623,6 +1623,34 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
+@@ -84,6 +84,7 @@ import com.droiddeck.launcher.input.InputOutput
+ import com.droiddeck.launcher.input.InputCommand
+ import com.droiddeck.launcher.input.quickButton
+ import com.droiddeck.launcher.input.InputProfiles
++import com.droiddeck.launcher.input.withQuestKeys
+ import com.droiddeck.launcher.input.InputProfile
+ import com.droiddeck.launcher.input.InputAction
+ import com.droiddeck.launcher.input.InputRole
+@@ -258,6 +259,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
+     private var inputEditor by mutableStateOf<com.droiddeck.launcher.ui.InputEditorTarget?>(null)
+     @Volatile private var inputUsesLocalActions = false
+     private var inputUsesPointer = false
++    private var questKeys by mutableStateOf(false)
+     private var inputProfile = InputProfile.defaults(InputProfile.GAME)
+     private var stockInputProfile = InputProfile.defaults(InputProfile.GAME)
+     private val inputMotion = InputMotion { inputRouter }
+@@ -1623,6 +1625,25 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
                          pauseAnimated = false
                      },
                  )
 +                if (com.droiddeck.launcher.session.QuestExperimental.isSupported() && SessionState.running &&
 +                    !loading.visible && !leaving && !appUiOwnsPointer() && !pcKeyboardOpen && !drawerXr) {
-+                    androidx.compose.foundation.layout.Box(Modifier.fillMaxSize().padding(12.dp),
-+                        contentAlignment = androidx.compose.ui.Alignment.TopEnd) {
-+                        val expanded = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
-+                        androidx.compose.foundation.layout.Column(horizontalAlignment = androidx.compose.ui.Alignment.End,
-+                            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
-+                            androidx.compose.material3.Button(onClick = { expanded.value = !expanded.value }) {
-+                                androidx.compose.material3.Text(if (expanded.value) "Quest  ×" else "Quest  ☰")
-+                            }
-+                            if (expanded.value) {
-+                                androidx.compose.material3.Button(onClick = {
-+                                    expanded.value = false
-+                                    steamVrAction("quest-screen")
-+                                }) { androidx.compose.material3.Text(getString(R.string.ppqt_screen)) }
-+                                androidx.compose.material3.Button(onClick = {
-+                                    expanded.value = false
-+                                    togglePcKeyboard()
-+                                }) { androidx.compose.material3.Text(getString(R.string.quest_keys)) }
-+                                androidx.compose.material3.Button(onClick = {
-+                                    expanded.value = false
-+                                    drawerPage = com.droiddeck.launcher.ui.SessionDrawerPage.VR
-+                                    drawerOpen = true
-+                                }) { androidx.compose.material3.Text("VR / SteamVR") }
-+                            }
++                    com.droiddeck.launcher.ui.QuestDock(
++                        keysEnabled = questKeys,
++                        toggleKeys = {
++                            releasePads()
++                            questKeys = !questKeys
++                            refreshInputProfile()
++                            android.util.Log.i("QuestPad", "Keyboard profile: $questKeys")
++                        },
++                        screen = { steamVrAction("quest-screen") },
++                        pad = { steamVrAction("quest-pad") },
++                        keyboard = { togglePcKeyboard() },
++                        vr = {
++                            drawerPage = com.droiddeck.launcher.ui.SessionDrawerPage.VR
++                            drawerOpen = true
 +                        }
-+                    }
++                    )
 +                }
                  if (leaving) com.droiddeck.launcher.ui.FloodSpread(
                      com.droiddeck.launcher.ui.LocalPalette.current.signal,
                      ball = if (loading.visible) com.droiddeck.launcher.ui.ThrobberSpot.ball else null,
-@@ -3523,7 +3551,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
+@@ -3523,7 +3544,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
          surfaceH = 0
          glassesOutputActive = false
          bottomOutputActive = false
@@ -536,7 +681,15 @@ index 25233ff..d29ed0d 100644
          CompositorHost.detach(holder.surface)
          bottomGame?.takeIf { it.holder === holder }?.let { screen -> uiHandler.post { recoverBottomOutput(screen) } }
      }
-@@ -7069,7 +7097,9 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
+@@ -5384,6 +5405,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
+         val game = inputGameKey()
+         SessionState.inputGame = game
+         inputProfile = library.compileActive(desktop, secondScreenMode.panel(this), game)
++        if (questKeys) inputProfile = inputProfile.withQuestKeys()
+         stockInputProfile = library.compileStock(desktop, secondScreenMode.panel(this), game)
+         primaryInputLayout = library.activeLayout(desktop, InputRole.PRIMARY, game)
+         adaptiveSticks = primaryInputLayout?.adaptiveSticks
+@@ -7069,7 +7091,9 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
      private val questSteamVrRequest = object : Runnable {
          override fun run() {
              if (com.droiddeck.launcher.session.QuestSteamVrLaunch.takeRequest(this@SessionActivity) &&
@@ -547,17 +700,18 @@ index 25233ff..d29ed0d 100644
              uiHandler.postDelayed(this, 1000)
          }
      }
-@@ -7130,8 +7160,11 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
+@@ -7130,8 +7154,12 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
      }
  
      private fun steamVrAction(action: String) {
 -        if (action == "start" && com.droiddeck.launcher.session.QuestExperimental.isSupported()) {
 -            startActivity(android.content.Intent(this, QuestXrActivity::class.java))
-+        if ((action == "start" || action == "quest-screen") && com.droiddeck.launcher.session.QuestExperimental.isSupported()) {
++        if ((action == "start" || action == "quest-screen" || action == "quest-pad") && com.droiddeck.launcher.session.QuestExperimental.isSupported()) {
 +            if (!SessionState.running || SessionState.stopRequested) return
 +            drawerOpen = false
 +            startActivity(android.content.Intent(this, QuestXrActivity::class.java)
-+                .putExtra("ppqt_screen", action == "quest-screen"))
++                .putExtra("ppqt_screen", action != "start")
++                .putExtra("ppqt_pad", action == "quest-pad"))
              return
          }
          if (action == "start" && com.droiddeck.launcher.xr.XrPlatform.current(this) == com.droiddeck.xr.XrPlatform.ANDROID_XR) {
@@ -574,6 +728,30 @@ index 306d013..78e3773 100644
      )
  
      fun setScale(context: Context, percent: Int) {
+diff --git a/app/src/main/java/com/droiddeck/launcher/input/QuestKeys.kt b/app/src/main/java/com/droiddeck/launcher/input/QuestKeys.kt
+new file mode 100644
+index 0000000..83e4ee4
+--- /dev/null
++++ b/app/src/main/java/com/droiddeck/launcher/input/QuestKeys.kt
+@@ -0,0 +1,18 @@
++package com.droiddeck.launcher.input
++
++import com.droiddeck.launcher.input.InputControl.*
++
++// Session-only keyboard fallback for games that miss Wine's virtual controller.
++// Linux evdev codes, shared by Bluetooth controllers and the Quest Touch pair.
++internal fun InputProfile.withQuestKeys(): InputProfile {
++    fun key(code: Int) = InputAction.Keys(listOf(code))
++    val keys = mapOf(
++        LS to InputAction.Directions(103, 106, 108, 105),
++        UP to key(103), RIGHT to key(106), DOWN to key(108), LEFT to key(105),
++        A to key(44), X to key(45), B to key(46), Y to key(30), // Z X C A
++        LB to key(15), RB to key(32), LT to key(31), RT to key(46), // Tab D S C
++        START to key(1), SELECT to key(28), L3 to key(28), R3 to key(1)
++    )
++    val mapped = InputControl.padControls.associateWith { keys[it] ?: InputAction.Disabled }
++    return copy(bindings = bindings + mapOf(InputRole.PHYSICAL to mapped, InputRole.PRIMARY to mapped))
++}
 diff --git a/app/src/main/java/com/droiddeck/launcher/session/SessionPrefs.kt b/app/src/main/java/com/droiddeck/launcher/session/SessionPrefs.kt
 index d860adf..0e35c6d 100644
 --- a/app/src/main/java/com/droiddeck/launcher/session/SessionPrefs.kt
@@ -597,6 +775,163 @@ index d860adf..0e35c6d 100644
          return if (!steamSession && saved == OSC_STEAM_QAM) OSC_AUTO else saved
      }
  
+diff --git a/app/src/main/java/com/droiddeck/launcher/session/SessionService.kt b/app/src/main/java/com/droiddeck/launcher/session/SessionService.kt
+index 64e4eba..aca5e08 100644
+--- a/app/src/main/java/com/droiddeck/launcher/session/SessionService.kt
++++ b/app/src/main/java/com/droiddeck/launcher/session/SessionService.kt
+@@ -769,7 +769,14 @@ class SessionService : Service() {
+                 abandonStart(gen, sessionDir)
+                 return
+             }
+-            SessionEvents.step("controller-sync") { SessionState.padBridge?.syncConnectedControllers() }
++            SessionEvents.step("controller-sync") {
++                val bridge = SessionState.padBridge
++                if (QuestExperimental.isSupported() && SessionState.mode == MODE_RUN) {
++                    // Wine games can enumerate event0 only once, before the first button press.
++                    Log.i("QuestPad", "Gamepad at guest launch: " + bridge?.start())
++                }
++                bridge?.syncConnectedControllers()
++            }
+         }
+         val noSteamGame = noSteamGame()
+         if (noSteamGame) guest.add("DD_PIN_CORES=0")
+diff --git a/app/src/main/java/com/droiddeck/launcher/ui/QuestDock.kt b/app/src/main/java/com/droiddeck/launcher/ui/QuestDock.kt
+new file mode 100644
+index 0000000..a0fb742
+--- /dev/null
++++ b/app/src/main/java/com/droiddeck/launcher/ui/QuestDock.kt
+@@ -0,0 +1,131 @@
++package com.droiddeck.launcher.ui
++
++import androidx.compose.animation.*
++import androidx.compose.animation.core.animateFloatAsState
++import androidx.compose.foundation.BorderStroke
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.interaction.*
++import androidx.compose.foundation.layout.*
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.shape.CircleShape
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.outlined.*
++import androidx.compose.material3.Icon
++import androidx.compose.material3.Surface
++import androidx.compose.material3.Text
++import androidx.compose.runtime.*
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.alpha
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.vector.ImageVector
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.text.style.TextAlign
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import com.droiddeck.launcher.R
++import kotlinx.coroutines.delay
++
++private val dockAccent = Color(0xFF76E6DD)
++private val dockBackground = Color(0xF510192B)
++
++@Composable
++internal fun QuestDock(keysEnabled: Boolean, toggleKeys: () -> Unit, screen: () -> Unit, pad: () -> Unit, keyboard: () -> Unit, vr: () -> Unit) {
++    var open by remember { mutableStateOf(false) }
++    var idle by remember { mutableStateOf(false) }
++    val pointer = remember { MutableInteractionSource() }
++    val hovered by pointer.collectIsHoveredAsState()
++    val focused by pointer.collectIsFocusedAsState()
++    LaunchedEffect(open, hovered, focused) {
++        idle = false
++        if (open) {
++            delay(12000)
++            open = false
++        } else if (!hovered && !focused) {
++            delay(3500)
++            idle = true
++        }
++    }
++    val opacity by animateFloatAsState(if (idle && !keysEnabled) 0.55f else 1f, label = "Quest dock")
++    fun choose(action: () -> Unit) {
++        open = false
++        action()
++    }
++    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomEnd) {
++        if (open) {
++            Box(Modifier.matchParentSize().clickable(
++                interactionSource = remember { MutableInteractionSource() }, indication = null
++            ) { open = false })
++        }
++        Column(Modifier.navigationBarsPadding().padding(16.dp),
++            horizontalAlignment = Alignment.End) {
++            androidx.compose.animation.AnimatedVisibility(
++                visible = open, modifier = Modifier.weight(1f, fill = false),
++                enter = fadeIn() + slideInVertically { it / 6 },
++                exit = fadeOut() + slideOutVertically { it / 6 }
++            ) {
++                Surface(Modifier.padding(bottom = 10.dp).width(300.dp),
++                    shape = RoundedCornerShape(24.dp), color = dockBackground,
++                    border = BorderStroke(1.dp, dockAccent.copy(alpha = .32f))) {
++                    Column(Modifier.verticalScroll(rememberScrollState()).padding(10.dp),
++                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
++                        val russian = androidx.compose.ui.platform.LocalConfiguration.current.locales[0].language == "ru"
++                        Surface(onClick = { choose(toggleKeys) }, modifier = Modifier.fillMaxWidth(),
++                            color = if (keysEnabled) dockAccent else Color(0xFF202D43),
++                            shape = RoundedCornerShape(16.dp)) {
++                            Row(Modifier.heightIn(min = 52.dp).padding(horizontal = 12.dp),
++                                verticalAlignment = Alignment.CenterVertically,
++                                horizontalArrangement = Arrangement.SpaceBetween) {
++                                Text(if (russian) "Геймпад → клавиши" else "Gamepad → keys",
++                                    modifier = Modifier.weight(1f),
++                                    color = if (keysEnabled) dockBackground else Color.White, fontSize = 15.sp)
++                                Icon(if (keysEnabled) Icons.Outlined.ToggleOn else Icons.Outlined.ToggleOff,
++                                    if (keysEnabled) "ON" else "OFF", modifier = Modifier.size(32.dp),
++                                    tint = if (keysEnabled) dockBackground else dockAccent)
++                            }
++                        }
++                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++                            QuestTile(Icons.Outlined.DesktopWindows, stringResource(R.string.ppqt_screen)) { choose(screen) }
++                            QuestTile(Icons.Outlined.VideogameAsset, "Touch → Xbox") { choose(pad) }
++                        }
++                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++                            QuestTile(Icons.Outlined.Keyboard, stringResource(R.string.quest_keys)) { choose(keyboard) }
++                            QuestTile(Icons.Outlined.Settings, "VR / SteamVR") { choose(vr) }
++                        }
++                    }
++                }
++            }
++            Surface(onClick = { open = !open }, modifier = Modifier.size(52.dp).alpha(opacity),
++                interactionSource = pointer, shape = CircleShape,
++                color = if (open) dockAccent else dockBackground,
++                border = BorderStroke(1.dp, dockAccent.copy(alpha = .65f))) {
++                Box(contentAlignment = Alignment.Center) {
++                    Icon(if (open) Icons.Outlined.Close else if (keysEnabled) Icons.Outlined.Keyboard else Icons.Outlined.ViewInAr,
++                        "Quest", tint = if (open) dockBackground else dockAccent)
++                }
++            }
++        }
++    }
++}
++
++@Composable
++private fun RowScope.QuestTile(icon: ImageVector, label: String, action: () -> Unit) {
++    val pointer = remember { MutableInteractionSource() }
++    val hovered by pointer.collectIsHoveredAsState()
++    val focused by pointer.collectIsFocusedAsState()
++    val active = hovered || focused
++    Surface(onClick = action, interactionSource = pointer,
++        modifier = Modifier.weight(1f), shape = RoundedCornerShape(16.dp),
++        color = if (active) Color(0xFF174459) else Color(0xFF202D43),
++        border = if (active) BorderStroke(1.dp, dockAccent) else null) {
++        Column(Modifier.padding(horizontal = 4.dp, vertical = 12.dp),
++            horizontalAlignment = Alignment.CenterHorizontally,
++            verticalArrangement = Arrangement.spacedBy(6.dp)) {
++            Icon(icon, null, tint = dockAccent)
++            Text(label, color = Color.White, fontSize = 15.sp, lineHeight = 19.sp,
++                textAlign = TextAlign.Center)
++        }
++    }
++}
 diff --git a/app/src/main/java/com/droiddeck/launcher/ui/SessionOverlay.kt b/app/src/main/java/com/droiddeck/launcher/ui/SessionOverlay.kt
 index 2492014..9b9a04b 100644
 --- a/app/src/main/java/com/droiddeck/launcher/ui/SessionOverlay.kt

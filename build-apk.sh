@@ -27,6 +27,11 @@ git -C "$checkout" checkout --quiet --detach "$commit"
 git -C "$checkout" submodule update --init --recursive --jobs 4
 PPQT_GPU_VARIANT="$variant" python3 "$root/apply-android-overlay.py" "$checkout"
 
+# Build from the same pinned DroidDeck revision as the Android ring writer.
+pads="$checkout/app/src/main/assets/quest-pad"
+bash "$checkout/tools/bionic-runtime/dd-directcontroller/build.sh" dlls "$pads"
+install -m 644 "$root/quest/launch.sh" "$pads/launch.sh"
+
 asset=assets/portprotonqt/PortProtonQt.AppImage
 asset_file=$checkout/app/src/main/$asset
 install -D -m 644 -- "$image" "$asset_file"

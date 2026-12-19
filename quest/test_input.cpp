@@ -16,6 +16,18 @@ static XrResult XRAPI_PTR sample(XrHandTrackerEXT, const XrHandJointsLocateInfoE
 }
 
 int main() {
+    QuestGamepad game;
+    game.hand(0,true,false,true,.1f,1.f,.7f,.8f);
+    assert(game.mask==((1<<2)|(1<<4)|(1<<8)));
+    assert(game.x[0]==0 && game.y[0]==-1 && game.trigger[0]==.7f);
+    game.hand(1,false,true,false,-1,-1,.02f,0);
+    assert(game.mask==((1<<1)|(1<<2)|(1<<4)|(1<<8)));
+    assert(game.x[1]==-1 && game.y[1]==1 && game.trigger[1]==0);
+    QuestGamepad other;
+    other.hand(0,false,true,false,0,0,0,0);
+    other.hand(1,true,false,true,0,0,1,1);
+    assert(other.mask==((1<<0)|(1<<3)|(1<<5)|(1<<9)));
+    assert(QuestGamepad{}.mask==0 && QuestGamepad{}.trigger[1]==0);
     QuestScreen s;
     XrPosef head{{0,0,0,1},{0,1.6f,0}};
     s.place(head);
