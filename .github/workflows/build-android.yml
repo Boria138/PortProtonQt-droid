@@ -78,6 +78,11 @@ jobs:
           ref: ${{ env.DROIDDECK_COMMIT }}
           path: upstream-droiddeck
           persist-credentials: false
+      - name: Test Quest stereo frame layout and eye transforms
+        if: matrix.gpu == 'adreno'
+        run: |
+          g++ -std=c++17 -Iupstream-droiddeck/tools/vr/src quest/openvr/test_mailbox.cpp -o "$RUNNER_TEMP/test-stereo"
+          "$RUNNER_TEMP/test-stereo"
       - uses: actions/download-artifact@v7
         with:
           name: PortProtonQt-AppImage-aarch64

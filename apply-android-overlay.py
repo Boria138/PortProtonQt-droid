@@ -370,6 +370,7 @@ def apply(root: Path) -> None:
     # The VR page is only exposed on supported Quest headsets.
     quest = Path(__file__).resolve().parent / "quest"
     subprocess.run(["git", "apply", "--no-index", str(quest / "droiddeck.patch")], cwd=root, check=True)
+    shutil.copyfile(quest / "openvr/mailbox.h", src / "cpp/questxr/mailbox.h")
     shutil.copyfile(quest / "quest_input.h", src / "cpp/questxr/quest_input.h")
     for locale, keys, screen, enter, gestures in (
         ("values", "Keyboard", "Virtual screen", "Enter", "Index pinch or trigger to click. Right middle pinch to right-click, drag to scroll. Touch grip for right click, stick to scroll. Hold Menu or pinch the left middle finger and thumb for 1.2 s to exit the screen."),

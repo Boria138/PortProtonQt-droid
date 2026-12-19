@@ -1,6 +1,16 @@
 # PortProtonQt для Android
 
-![PortProtonQt для Quest 3S — XInput Preview](docs/quest-xinput.png)
+[![PortProtonQt · OpenVR → OpenXR · Quest 3S Preview](docs/quest-openvr.png)](docs/quest-openvr.md)
+
+## PC VR прямо на Quest 3S
+
+В ветке `quest` появился экспериментальный мост **OpenVR → OpenXR**. На Quest 3S удалось запустить Windows-версию ComeCloser без стриминга с ПК. Работают стереоизображение, трекинг головы и базовое управление Touch. В тесте с тремя GPU-буферами получили около 6 новых кадров в секунду. Пока это прототип для экспериментов.
+
+[Анонс и результаты теста](docs/quest-openvr.md) · [Сборка моста](quest/openvr/README.md) · [Сборки Android](https://github.com/Boria138/PortProtonQt-droid/actions/workflows/build-android.yml?query=branch%3Aquest)
+
+Для VR нужны отдельные компоненты моста. В APK они не включены.
+
+## Управление в обычных играх
 
 **Quest 3S · XInput Preview** — в ветке `quest` появился экспериментальный ввод для Windows-игр без эмуляции клавиатуры. Подключите Bluetooth-геймпад к шлему или выберите «Touch → Xbox» в компактной панели. Для Quest скачивайте вариант **Adreno** из [GitHub Actions](https://github.com/Boria138/PortProtonQt-droid/actions/workflows/build-android.yml?query=branch%3Aquest).
 
