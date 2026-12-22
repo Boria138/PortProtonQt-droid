@@ -2,7 +2,15 @@
 
 Один запуск GitHub Actions собирает **AArch64 AppImage** из ветки `main` репозитория [linux-gaming-ru/PortProtonQt](https://github.com/linux-gaming-ru/PortProtonQt) и **два APK ARM64** с тем же AppImage внутри — для Adreno и PowerVR. APK использует код Linux-рантайма и запуска приложений из зафиксированной ревизии [DroidDeck](https://github.com/Droid-Deck/DroidDeck)
 
-Android-оболочка собирается в облегчённом профиле: без магазинов DroidDeck и трекинга рук. В обоих APK остаются PRoot, DirectAudio и фикс совместимости DroidDeck для DiRT 3 и DiRT Showdown. Пакет PowerVR (~32 МиБ) вложен только в вариант PowerVR. Gamescope, выбор видеодрайверов, HUD, геймпад и клавиатура остаются в Linux-сессии.
+Android-оболочка собирается в облегчённом профиле: без магазинов DroidDeck и трекинга рук. В обоих APK остаются PRoot, DirectAudio и фикс совместимости DroidDeck для DiRT 3 и DiRT Showdown. Пакет PowerVR (~32 МиБ) вложен только в вариант PowerVR
+
+## Раннеры и ограничения Android-сборки
+
+- **Proton:** вместо Proton-LG используется `PROTON_GE` (`GE-Proton11-16-aarch64`). **Wine:** вместо Wine-LG используется `WINE_SODA` (`soda-11.0-39-experimental-aarch64` от Bottles). В менеджере версий доступны отдельные вкладки **Soda** и **DroidDeck-Proton**.
+- **Совместимость PPDB:** старые настройки `PROTON_LG` и `WINE_LG`, в том числе с закреплёнными версиями, перенаправляются на GE-Proton и Soda соответственно. Файлы PPDB не переписываются.
+- **Оверлей:** вместо MangoHud используется HUD DroidDeck. MangoHud и vkBasalt отключены при запуске игр
+- **Интеграции:** убрана интеграция со Steam, а также элементы GOG и Epic Games Store.
+- **Добавление вручную:** через диалог или перетаскиванием можно добавить Windows-программу или образ диска, но не Linux-бинарник.
 
 ## Как редактировать темы и Custom Data на Android
 
