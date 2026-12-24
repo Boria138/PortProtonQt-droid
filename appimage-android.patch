@@ -1877,7 +1877,7 @@ diff --git a/portprotonqt/input_manager/dpad.py b/portprotonqt/input_manager/dpa
 -        if code == PAD_AXIS_LEFT_X:
 -            if abs(value) < self.dead_zone:
 -                return True
--            value = 1 if value > self.dead_zone else -1
+-            value = 1 if value > 0 else -1
 -        checkboxes = [
 -            dialog.add_to_steam_checkbox,
 -            dialog.add_to_menu_checkbox,
