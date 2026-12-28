@@ -50,7 +50,8 @@ jobs:
         gpu: [adreno, powervr]
     env:
       APK_VARIANT: ${{ matrix.gpu }}
-      DROIDDECK_COMMIT: de9c8ededf9145c8ba3acd1647c61aa787dca043
+      # DroidDeck 0.9.0
+      DROIDDECK_COMMIT: c7231bb6b5937b17510cadb86012bca36dca0b0d
       DROIDDECK_GITHUB_REPOSITORY: Droid-Deck/DroidDeck
     steps:
       - name: Free disk space for APK build
