@@ -49,9 +49,9 @@ diff --git a/build-aux/AppImage/portprotonqt-appimage.sh b/build-aux/AppImage/po
  	"$MEDIA_LIBRARY" \
  	/usr/lib/libQt6Core.so* \
  	/usr/lib/libQt6Gui.so* \
-@@ -113,5 +113,16 @@ for module in "$PYSIDE_DIR"/Qt*.so; do
- done
- rm -rf "$PYSIDE_DIR"/QtAsyncio
+@@ -135,5 +135,16 @@
+     path.write_bytes(pickle.dumps({key: data[key] for key in fields if key in data}, protocol=4))
+ PY
  
 +# DwarFS can deduplicate the data without storing hardlinks. Keep separate
 +# inodes for the sharun wrappers: libarchive cannot restore their hardlinks
