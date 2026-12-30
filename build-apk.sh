@@ -40,7 +40,9 @@ install -D -m 644 -- "$image" "$asset_file"
 sha256sum < "$asset_file" | cut -d ' ' -f 1 > "$asset_file.sha256"
 (
     cd "$checkout"
-    DROIDDECK_SKIP_RUST=1 DROIDDECK_BUILD_VARIANT=release bash tools/build_local.sh
+    # Upstream still uses the GitHub slug for optional CI artifact reuse, even with a GitLab origin.
+    DROIDDECK_GITHUB_REPOSITORY="${DROIDDECK_GITHUB_REPOSITORY:-Droid-Deck/DroidDeck}" \
+        DROIDDECK_SKIP_RUST=1 DROIDDECK_BUILD_VARIANT=release bash tools/build_local.sh
 )
 apk=$checkout/app/build/outputs/apk/release/app-release.apk
 unzip -p "$apk" "$asset" | sha256sum | cut -d ' ' -f 1 | cmp - "$asset_file.sha256"
