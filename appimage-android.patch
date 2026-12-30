@@ -3206,14 +3206,13 @@ diff --git a/tests/test_portproton_scripts.py b/tests/test_portproton_scripts.py
 index 1833b5d3..ba8055c6 100644
 --- a/tests/test_portproton_scripts.py
 +++ b/tests/test_portproton_scripts.py
-@@ -2,11 +2,74 @@
+@@ -3,4 +3,5 @@
  import os
  import shutil
  import subprocess
 +import sys
  from pathlib import Path
- 
- from pytest import mark, skip
+@@ -10,5 +11,67 @@
  
  
 +def test_android_pinned_runner_downloads(tmp_path: Path) -> None:
