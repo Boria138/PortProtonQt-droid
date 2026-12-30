@@ -50,9 +50,9 @@ jobs:
         gpu: [adreno, powervr]
     env:
       APK_VARIANT: ${{ matrix.gpu }}
-      # DroidDeck 0.9.0
-      DROIDDECK_COMMIT: c7231bb6b5937b17510cadb86012bca36dca0b0d
-      DROIDDECK_GITHUB_REPOSITORY: Droid-Deck/DroidDeck
+      # DroidDeck 0.9.1
+      DROIDDECK_COMMIT: 04d788a7239361c61d1ae4f1061f517aec1756ec
+      DROIDDECK_REPOSITORY: https://gitlab.com/droiddeck/DroidDeck.git
     steps:
       - name: Free disk space for APK build
         uses: jlumbroso/free-disk-space@v2.0.0
@@ -65,12 +65,12 @@ jobs:
           preinstalled-runtimes: 'false'
           swap-storage: 'false'
       - uses: actions/checkout@v5
-      - uses: actions/checkout@v5
-        with:
-          repository: Droid-Deck/DroidDeck
-          ref: ${{ env.DROIDDECK_COMMIT }}
-          path: upstream-droiddeck
-          persist-credentials: false
+      - name: Check out pinned DroidDeck from GitLab
+        run: |
+          git init upstream-droiddeck
+          git -C upstream-droiddeck remote add origin "$DROIDDECK_REPOSITORY"
+          git -C upstream-droiddeck fetch --depth=1 origin "$DROIDDECK_COMMIT"
+          git -C upstream-droiddeck checkout --detach FETCH_HEAD
       - uses: actions/download-artifact@v7
         with:
           name: PortProtonQt-AppImage-aarch64

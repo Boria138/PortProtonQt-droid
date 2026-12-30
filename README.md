@@ -1,6 +1,6 @@
 # PortProtonQt для Android
 
-Один запуск GitHub Actions собирает **AArch64 AppImage** из ветки `main` репозитория [linux-gaming-ru/PortProtonQt](https://github.com/linux-gaming-ru/PortProtonQt) и **два APK ARM64** с тем же AppImage внутри — для Adreno и PowerVR. APK использует код Linux-рантайма и запуска приложений из зафиксированной ревизии [DroidDeck](https://github.com/Droid-Deck/DroidDeck)
+Один запуск GitHub Actions собирает **AArch64 AppImage** из ветки `main` репозитория [linux-gaming-ru/PortProtonQt](https://github.com/linux-gaming-ru/PortProtonQt) и **два APK ARM64** с тем же AppImage внутри — для Adreno и PowerVR. APK использует код Linux-рантайма и запуска приложений из зафиксированной ревизии [DroidDeck 0.9.1](https://gitlab.com/droiddeck/DroidDeck/-/releases/0.9.1).
 
 Android-оболочка собирается в облегчённом профиле: без магазинов DroidDeck и трекинга рук. В обоих APK остаются PRoot, DirectAudio и фикс совместимости DroidDeck для DiRT 3 и DiRT Showdown. Пакет PowerVR (~32 МиБ) вложен только в вариант PowerVR
 

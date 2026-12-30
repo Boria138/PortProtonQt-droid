@@ -1636,7 +1636,7 @@ index f375c939..fb3680d8 100644
  logger = get_logger(__name__)
  
 +DROIDDECK_SOURCE = "DroidDeck-Proton"
-+DROIDDECK_REPO = "Droid-Deck/DroidDeck-Proton"
++DROIDDECK_FILES = "https://gitlab.com/api/v4/projects/droiddeck%2FDroidDeck-Proton/packages/generic/release-files"
 +
 +
 +def load_pinned_soda():
@@ -1652,15 +1652,15 @@ index f375c939..fb3680d8 100644
 +
 +
 +def load_droiddeck_proton(session):
-+    """List published ARM64 archives directly from GitHub, not the Wine metadata."""
++    """List published ARM64 archives from DroidDeck's GitLab mirror."""
 +    response = session.get(
-+        f"https://api.github.com/repos/{DROIDDECK_REPO}/releases",
-+        params={"per_page": 30}, timeout=5,
++        "https://gitlab.com/droiddeck/DroidDeck-CI/-/raw/main/releases/DroidDeck-Proton/all.json",
++        timeout=5,
 +    )
 +    response.raise_for_status()
 +    releases = response.json()
 +    if not isinstance(releases, list):
-+        raise ValueError("Expected a GitHub release list")
++        raise ValueError("Expected a DroidDeck release list")
 +
 +    entries = []
 +    for release in releases:
@@ -1678,10 +1678,10 @@ index f375c939..fb3680d8 100644
 +            name = asset.get("name")
 +            if name not in (f"{tag}-aarch64.tar.gz", f"{tag}-aarch64.tar.xz"):
 +                continue
-+            url = f"https://github.com/{DROIDDECK_REPO}/releases/download/{tag}/{name}"
-+            if asset.get("browser_download_url") != url:
++            upstream = f"https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/{tag}/{name}"
++            if asset.get("browser_download_url") != upstream:
 +                continue
-+            entry = {"name": name, "url": url}
++            entry = {"name": name, "url": f"{DROIDDECK_FILES}/{tag}/{name}"}
 +            size = asset.get("size")
 +            if isinstance(size, int) and size >= 0:
 +                entry["size_human"] = f"{size / 1024**2:.1f} MiB"
@@ -3296,7 +3296,7 @@ index 5fe725e4..bef56725 100644
 +    from requests import HTTPError
 +    from portprotonqt.dialogs import wine_loader
 +
-+    api_url = "https://api.github.com/repos/Droid-Deck/DroidDeck-Proton/releases"
++    api_url = "https://gitlab.com/droiddeck/DroidDeck-CI/-/raw/main/releases/DroidDeck-Proton/all.json"
 +    tag = "DroidDeck-Proton-11-19.1"
 +    base = f"https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/{tag}"
 +    archive = f"{tag}-aarch64.tar.gz"
@@ -3308,7 +3308,7 @@ index 5fe725e4..bef56725 100644
 +        {"name": f"{tag}-aarch64.tar.xz", "browser_download_url": "https://example.com/wrong.tar.xz"},
 +    ]}]
 +    if not droiddeck_ok:
-+        api_response.raise_for_status.side_effect = HTTPError("GitHub unavailable")
++        api_response.raise_for_status.side_effect = HTTPError("GitLab unavailable")
 +
 +    metadata_response = MagicMock()
 +    metadata_response.__enter__.return_value = metadata_response
@@ -3332,12 +3332,12 @@ index 5fe725e4..bef56725 100644
 +    loader.loading_error.connect(errors.append)
 +    loader.run()
 +
-+    session.get.assert_any_call(api_url, params={"per_page": 30}, timeout=5)
++    session.get.assert_any_call(api_url, timeout=5)
 +    expected = {}
 +    if metadata_ok:
 +        expected["proton_ge"] = [{"name": "GE-Proton-aarch64"}]
 +    if droiddeck_ok:
-+        expected["DroidDeck-Proton"] = [{"name": archive, "url": f"{base}/{archive}", "size_human": "1.0 MiB"}]
++        expected["DroidDeck-Proton"] = [{"name": archive, "url": f"https://gitlab.com/api/v4/projects/droiddeck%2FDroidDeck-Proton/packages/generic/release-files/{tag}/{archive}", "size_human": "1.0 MiB"}]
 +    if soda_ok:
 +        expected["Soda"] = [{
 +            "name": f"{soda_version}.tar.xz",

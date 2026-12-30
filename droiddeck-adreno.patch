@@ -7,10 +7,10 @@ DroidDeck: дополнение для Adreno
     и по-прежнему сверять контрольные суммы остальных пакетов.
 
 diff --git a/app/build.gradle b/app/build.gradle
-index d5661ba..f9c2bac 100644
+index 250f7f1..31ee9b4 100644
 --- a/app/build.gradle
 +++ b/app/build.gradle
-@@ -351,7 +351,7 @@ tasks.named('preBuild').configure { dependsOn(stageGogNotices) }
+@@ -357,7 +357,7 @@ tasks.named('preBuild').configure { dependsOn(stageGogNotices) }
  
  // PortProtonQt bundles its runtime packs in CI too.
      def stageLocalPacks = tasks.register('stageLocalPacks', Sync) {
