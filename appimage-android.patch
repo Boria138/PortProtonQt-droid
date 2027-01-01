@@ -178,7 +178,7 @@ index 55e8a7b0..8d412b14 100755
      pw_lsfg_vk_check
      pw_save_session_env || print_warning "Could not save Wine session environment"
  }
-@@ -4798,35 +4797,35 @@ gui_proton_downloader () {
+@@ -4798,35 +4797,31 @@ gui_proton_downloader () {
      create_new_dir "${PORT_DATA_PATH}/data/dist"
  
      PW_WINE_USE="$1"
@@ -214,25 +214,21 @@ index 55e8a7b0..8d412b14 100755
          local VERSION="$1"
          print_info "Download and install ${VERSION}..."
 -        URL_VERSION_PROTON_GIT=$(python_module json_tools wine-url "$VERSION" <<< "$METADATA" 2>/dev/null)
-+        if [[ "${VERSION^^}" == "${PW_WINE_SODA_VER^^}" ]] ; then
-+            URL_VERSION_PROTON_GIT="https://github.com/bottlesdevs/wine/releases/download/${PW_WINE_SODA_VER%-aarch64}/${PW_WINE_SODA_VER}.tar.xz"
++        METADATA_CLOUD_URL="https://git.linux-gaming.ru/Boria138/PortProton-Wine-Metadata/raw/branch/main/wine_metadata_all.json"
++        METADATA_GITHUB_URL="https://raw.githubusercontent.com/linux-gaming-ru/PortProtonQt-Wine-Metadata/main/wine_metadata_all.json"
++        if [[ "${MIRROR}" == CLOUD ]] ; then
++            METADATA=$(curl -fL -A 'PortProton' -s "$METADATA_CLOUD_URL")
 +        else
-+            METADATA_CLOUD_URL="https://git.linux-gaming.ru/Boria138/PortProton-Wine-Metadata/raw/branch/main/wine_metadata_all.json"
-+            METADATA_GITHUB_URL="https://raw.githubusercontent.com/linux-gaming-ru/PortProtonQt-Wine-Metadata/main/wine_metadata_all.json"
-+            if [[ "${MIRROR}" == CLOUD ]] ; then
-+                METADATA=$(curl -fL -A 'PortProton' -s "$METADATA_CLOUD_URL")
-+            else
-+                METADATA=$(curl -fL -s "$METADATA_GITHUB_URL")
-+            fi
-+            if [[ -z "$METADATA" ]] ; then
-+                fatal "failed to fetch metadata"
-+            fi
-+            URL_VERSION_PROTON_GIT=$(python_module json_tools wine-url "$VERSION" <<< "$METADATA" 2>/dev/null)
++            METADATA=$(curl -fL -s "$METADATA_GITHUB_URL")
 +        fi
++        if [[ -z "$METADATA" ]] ; then
++            fatal "failed to fetch metadata"
++        fi
++        URL_VERSION_PROTON_GIT=$(python_module json_tools wine-url "$VERSION" <<< "$METADATA" 2>/dev/null)
          if [[ -z "$URL_VERSION_PROTON_GIT" ]]; then
              fatal "no URL found for version ${VERSION}"
          fi
-@@ -4839,7 +4838,9 @@ gui_proton_downloader () {
+@@ -4839,7 +4834,9 @@ gui_proton_downloader () {
          if try_download "${URL_VERSION_PROTON_GIT}" "${PORT_DATA_PATH}/data/tmp/$FILENAME" "$USE_MIRROR" ; then
              if unpack "${PORT_DATA_PATH}/data/tmp/${FILENAME}" "${PORT_DATA_PATH}/data/dist/" ; then
                  try_remove_file "${PORT_DATA_PATH}/data/tmp/${FILENAME}"
@@ -243,7 +239,7 @@ index 55e8a7b0..8d412b14 100755
                      PW_WINE_USE=${VERSION^^}
                      edit_db_from_gui PW_WINE_USE
                  fi
-@@ -4880,7 +4881,7 @@ gui_edit_db () {
+@@ -4880,7 +4877,7 @@ gui_edit_db () {
      if [[ ! -e "/var/run/dbus/system_bus_socket" ]] ; then
          DISABLE_EDIT_DB_LIST+=" PW_USE_INHIBIT_SLEEP"
      fi
@@ -281,7 +277,7 @@ index e5b8187e..20d60f1e 100755
 -export PW_WINE_LG_VER="WINE_LG_11-10"
 +# Match the AArch64 archive name in the shared Wine metadata.
 +export PW_PROTON_GE_VER="GE-Proton11-16-aarch64"
-+# Official Bottles Soda AArch64 release (not in the shared Wine metadata).
++# Match the Soda AArch64 archive name in the shared Wine metadata.
 +export PW_WINE_SODA_VER="soda-11.0-39-experimental-aarch64"
  export PW_LIBS_VER="_v3.0.20260218"
  export PW_PLUGINS_VER="_v20"
@@ -1616,7 +1612,7 @@ diff --git a/portprotonqt/dialogs/wine_loader.py b/portprotonqt/dialogs/wine_loa
 index f375c939..fb3680d8 100644
 --- a/portprotonqt/dialogs/wine_loader.py
 +++ b/portprotonqt/dialogs/wine_loader.py
-@@ -1,17 +1,74 @@
+@@ -1,17 +1,60 @@
  """Wine metadata loader for PortProtonQt."""
  
  import os
@@ -1628,27 +1624,13 @@ index f375c939..fb3680d8 100644
  from PySide6.QtWidgets import QWidget
 +from requests import RequestException
  
-+from portprotonqt.config import get_portproton_scripts_path
  from portprotonqt.downloader import Downloader, get_requests_session
  from portprotonqt.logger import get_logger
-+from portprotonqt.settings_manager import read_dist_versions_from_var
  
  logger = get_logger(__name__)
  
 +DROIDDECK_SOURCE = "DroidDeck-Proton"
 +DROIDDECK_FILES = "https://gitlab.com/api/v4/projects/droiddeck%2FDroidDeck-Proton/packages/generic/release-files"
-+
-+
-+def load_pinned_soda():
-+    scripts_path = get_portproton_scripts_path()
-+    if not scripts_path:
-+        return []
-+    version = read_dist_versions_from_var(os.path.join(scripts_path, "var")).get("WINE_SODA", "")
-+    if not re.fullmatch(r"soda-[\d.]+-\d+(?:-experimental)?-aarch64", version):
-+        return []
-+    tag = version.removesuffix("-aarch64")
-+    name = f"{version}.tar.xz"
-+    return [{"name": name, "url": f"https://github.com/bottlesdevs/wine/releases/download/{tag}/{name}"}]
 +
 +
 +def load_droiddeck_proton(session):
@@ -1691,7 +1673,7 @@ index f375c939..fb3680d8 100644
  
  def get_directory_size(path: str) -> str:
      try:
-@@ -89,44 +146,56 @@ class WineLoadingThread(QThread):
+@@ -89,44 +132,53 @@ class WineLoadingThread(QThread):
          super().__init__(parent)
          self.downloader = Downloader(max_workers=1)
  
@@ -1766,9 +1748,6 @@ index f375c939..fb3680d8 100644
 +                else:
 +                    if entries:
 +                        metadata[DROIDDECK_SOURCE] = entries
-+
-+                if soda := load_pinned_soda():
-+                    metadata["Soda"] = soda
 +
 +                if not metadata and metadata_error is not None:
 +                    raise metadata_error
@@ -3212,7 +3191,7 @@ index 1833b5d3..ba8055c6 100644
  import subprocess
 +import sys
  from pathlib import Path
-@@ -10,5 +11,67 @@
+@@ -10,5 +11,66 @@
  
  
 +def test_android_pinned_runner_downloads(tmp_path: Path) -> None:
@@ -3230,13 +3209,13 @@ index 1833b5d3..ba8055c6 100644
 +print_info () { :; }
 +fatal () { echo "$*" >&2; exit 1; }
 +curl () {
-+    [[ ${offline:-0} == 0 ]] || fatal "Installed GE-Proton should not need metadata"
++    [[ ${offline:-0} == 0 ]] || fatal "Installed runners should not need metadata"
 +    [[ ${*: -1} == https://raw.githubusercontent.com/linux-gaming-ru/PortProtonQt-Wine-Metadata/main/wine_metadata_all.json ]] || exit 1
 +    cat <<'JSON'
 +{"proton_ge":[
 +    {"name":"GE-Proton11-16-x86_64","url":"https://example.com/wrong-architecture.tar.gz"},
 +    {"name":"GE-Proton11-16-aarch64","url":"https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-16/GE-Proton11-16-aarch64.tar.gz"}
-+]}
++],"Soda":[{"name":"soda-11.0-39-experimental-aarch64.tar.xz","url":"https://example.com/shared/soda-11.0-39-experimental-aarch64.tar.xz"}]}
 +JSON
 +}
 +python_module () { local module="$1"; shift; "$python" -m "portprotonqt.scripts_utils.$module" "$@"; }
@@ -3254,7 +3233,7 @@ index 1833b5d3..ba8055c6 100644
 +    offline=1 gui_proton_downloader "$alias" || exit 1
 +    [[ $PW_WINE_USE == GE-Proton11-16-aarch64 ]] || exit 1
 +done
-+offline=1 gui_proton_downloader WINE_LG || exit 1
++gui_proton_downloader WINE_LG || exit 1
 +for alias in WINE_SODA wine_lg WINE_LG_9-12-2 WINE_TEST_LG; do
 +    offline=1 gui_proton_downloader "$alias" || exit 1
 +    [[ $PW_WINE_USE == soda-11.0-39-experimental-aarch64 ]] || exit 1
@@ -3271,8 +3250,7 @@ index 1833b5d3..ba8055c6 100644
 +        "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/"
 +        "GE-Proton11-16/GE-Proton11-16-aarch64.tar.gz",
 +        "no_mirror",
-+        "https://github.com/bottlesdevs/wine/releases/download/"
-+        "soda-11.0-39-experimental/soda-11.0-39-experimental-aarch64.tar.xz",
++        "https://example.com/shared/soda-11.0-39-experimental-aarch64.tar.xz",
 +        "no_mirror",
 +    ]
 +
@@ -3284,13 +3262,13 @@ diff --git a/tests/test_proton_manager.py b/tests/test_proton_manager.py
 index 5fe725e4..bef56725 100644
 --- a/tests/test_proton_manager.py
 +++ b/tests/test_proton_manager.py
-@@ -15,6 +15,64 @@ from portprotonqt.dialogs.wine_extractor import ExtractionThread
+@@ -15,6 +15,56 @@ from portprotonqt.dialogs.wine_extractor import ExtractionThread
  from portprotonqt.tabs import library_tab
  
  
 +@pytest.mark.parametrize("metadata_ok, droiddeck_ok", [(True, True), (False, True), (True, False), (False, False)])
-+@pytest.mark.parametrize("soda_ok", [False, True])
-+def test_wine_manager_loads_sources_independently(monkeypatch, tmp_path, metadata_ok, droiddeck_ok, soda_ok):
++def test_wine_manager_loads_sources_independently(monkeypatch, metadata_ok, droiddeck_ok):
++    import json
 +    from unittest.mock import MagicMock
 +    from requests import HTTPError
 +    from portprotonqt.dialogs import wine_loader
@@ -3311,18 +3289,15 @@ index 5fe725e4..bef56725 100644
 +
 +    metadata_response = MagicMock()
 +    metadata_response.__enter__.return_value = metadata_response
-+    metadata_response.iter_content.return_value = [b'{"proton_ge": [{"name":"GE-Proton-aarch64"}]}']
++    shared_metadata = {"Soda": [{"name": "soda-11.0-39-experimental-aarch64.tar.xz",
++                                "url": "https://example.com/shared/soda-11.0-39-experimental-aarch64.tar.xz"}]}
++    metadata_response.iter_content.return_value = [json.dumps(shared_metadata).encode()]
 +    if not metadata_ok:
 +        metadata_response.raise_for_status.side_effect = HTTPError("Metadata unavailable")
 +
 +    session = MagicMock()
 +    session.__enter__.return_value = session
 +    session.get.side_effect = lambda url, **kwargs: api_response if url == api_url else metadata_response
-+    soda_tag = "soda-11.0-39-experimental"
-+    soda_version = f"{soda_tag}-aarch64"
-+    if soda_ok:
-+        (tmp_path / "var").write_text(f'export PW_WINE_SODA_VER="{soda_version}"\n', encoding="utf-8")
-+    monkeypatch.setattr(wine_loader, "get_portproton_scripts_path", lambda: str(tmp_path))
 +    monkeypatch.setattr(wine_loader, "get_requests_session", lambda: session)
 +    monkeypatch.setattr("portprotonqt.portproton_api.get_user_conf_setting", lambda _name: "GITHUB")
 +    loader = wine_loader.WineLoadingThread()
@@ -3334,14 +3309,9 @@ index 5fe725e4..bef56725 100644
 +    session.get.assert_any_call(api_url, timeout=5)
 +    expected = {}
 +    if metadata_ok:
-+        expected["proton_ge"] = [{"name": "GE-Proton-aarch64"}]
++        expected.update(shared_metadata)
 +    if droiddeck_ok:
 +        expected["DroidDeck-Proton"] = [{"name": archive, "url": f"https://gitlab.com/api/v4/projects/droiddeck%2FDroidDeck-Proton/packages/generic/release-files/{tag}/{archive}", "size_human": "1.0 MiB"}]
-+    if soda_ok:
-+        expected["Soda"] = [{
-+            "name": f"{soda_version}.tar.xz",
-+            "url": f"https://github.com/bottlesdevs/wine/releases/download/{soda_tag}/{soda_version}.tar.xz",
-+        }]
 +    assert loaded == ([expected] if expected else [])
 +    assert errors == ([] if expected else ["Metadata unavailable"])
 +
@@ -3349,7 +3319,7 @@ index 5fe725e4..bef56725 100644
  def test_nested_manager_registers_input_before_connecting_hints(monkeypatch: pytest.MonkeyPatch) -> None:
      from unittest.mock import MagicMock
      from PySide6.QtWidgets import QDialog, QPushButton
-@@ -115,8 +173,16 @@ def test_wine_tabs_hide_incompatible_sources(
+@@ -115,8 +165,16 @@ def test_wine_tabs_hide_incompatible_sources(
          lambda self: self.tab_widget.addTab(QWidget(), "Installed"),
      )
      manager = ProtonManager(theme=ThemeWrapper(load_theme("standart")))
